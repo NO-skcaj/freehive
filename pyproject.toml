@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "freehive"
+version = "0.2.0"
+description = "Aggregate free-tier LLM APIs and use them as subagents"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+fh = "freehive.cli:main"
+fhd = "freehive.service:main"
+
+[tool.setuptools]
+packages = ["freehive"]
