@@ -535,11 +535,11 @@ class PlanDocumentTests(unittest.TestCase):
             [{"name": "runs", "type": "command", "command": "python3 app.py"}],
             tasks,
         )
-        parsed = plandoc.parse_plan_document(document)
-        self.assertIn("Build a hello app", parsed["request"])
-        self.assertEqual(len(parsed["steps"]), 2)
-        self.assertIn("Write app", parsed["steps"][0])
-        self.assertIn("task_1", parsed["steps"][1])
+        self.assertIn("# Plan: Hello app", document)
+        self.assertIn("## Request", document)
+        self.assertIn("Build a hello app", document)
+        self.assertIn("1. **Write app**", document)
+        self.assertIn("2. **Test app** — reviewer (after task_1)", document)
         self.assertIn("## Verification", document)
 
     def test_extract_document_uses_ai_document_or_fallback(self) -> None:

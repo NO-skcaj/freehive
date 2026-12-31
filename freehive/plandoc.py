@@ -151,31 +151,6 @@ def extract_document(
     return fallback_document(request, summary, requirements, tests, tasks)
 
 
-def parse_plan_document(document: str) -> dict[str, Any]:
-    """Parse a markdown plan document into its request and ordered steps."""
-    text = str(document or "")
-    request = ""
-    steps: list[str] = []
-    section = ""
-    for line in text.splitlines():
-        heading = re.match(r"^\s*#{1,6}\s+(.*)$", line)
-        if heading:
-            section = heading.group(1).strip().lower()
-            continue
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if section in ("request", "goal", "instructions"):
-            request = (request + " " + stripped).strip()
-        elif section in ("steps", "step", "task order", "ordered steps"):
-            match = re.match(r"^\d+[.)]\s+(.*)$", stripped)
-            if match:
-                steps.append(match.group(1).strip())
-            elif line == line.lstrip() and stripped.startswith(("- ", "* ")):
-                steps.append(stripped[2:].strip())
-    return {"document": text, "request": request, "steps": steps}
-
-
 def _resolve_dependency(
     value: Any,
     assigned_ids: list[str],
@@ -448,9 +423,3 @@ def validate_plan(plan: dict[str, Any]) -> dict[str, Any]:
     updated["tasks"] = tasks
     updated["summary"] = str(updated.get("summary") or "").strip()
     return updated
-
-
-def normalize_task_runtime(task: dict[str, Any]) -> None:
-    """Clear runtime fields from one task (kept for callers that need it)."""
-    for key in _TASK_RUNTIME_KEYS:
-        task.pop(key, None)
