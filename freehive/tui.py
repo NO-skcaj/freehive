@@ -1749,7 +1749,7 @@ class FreebuffTuiTask:
         instance: str | None = None,
         history: list[dict[str, str]] | None = None,
         ready_timeout: float = 30.0,
-        poll_interval: float = 0.25,
+        poll_interval: float = 0.05,
         log: Callable[..., None] | None = None,
     ) -> None:
         self.manager = manager
@@ -2031,7 +2031,7 @@ class FreebuffTuiTask:
                     break
                 if deadline is not None and time.time() > deadline:
                     return self._finish("timeout", "Freebuff TUI did not become ready before the timeout.", started)
-                await asyncio.sleep(0.15)
+                await asyncio.sleep(0.05)
             if not ready and session.alive and session.screen_text().strip():
                 # Unknown wording in a newer Freebuff: try to proceed anyway.
                 ready = True

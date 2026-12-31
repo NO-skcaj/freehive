@@ -147,7 +147,7 @@ async def wait_service_up(seconds: float = 8.0) -> bool:
     while time.time() < deadline:
         if await is_service_up(timeout=0.5):
             return True
-        await asyncio.sleep(0.08)
+        await asyncio.sleep(0.04)
     return False
 
 
@@ -246,7 +246,7 @@ async def _stop_service_daemon() -> bool:
         if not await is_service_up(timeout=0.3):
             stopped = True
             break
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.02)
     if not stopped:
         with contextlib.suppress(Exception):
             pid = int(pid_path().read_text().strip())
@@ -256,7 +256,7 @@ async def _stop_service_daemon() -> bool:
             if not await is_service_up(timeout=0.3):
                 stopped = True
                 break
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.02)
         if not stopped:
             with contextlib.suppress(Exception):
                 pid = int(pid_path().read_text().strip())
@@ -2394,11 +2394,15 @@ async def run_command(args: argparse.Namespace, json_mode: bool) -> int:
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     env_json = os.environ.get("FH_JSON", "").strip().lower() in ("1", "true", "yes", "on")
+    # Parse errors happen before argparse returns the --json flag. Use it only
+    # to choose the error format, and ignore anything after the "--" separator.
+    before_sep = raw[: raw.index("--")] if "--" in raw else raw
+    parse_json = env_json or "--json" in before_sep
     parser = build_parser()
     try:
         args = parser.parse_args(raw)
     except UsageError as exc:
-        print_error(str(exc), env_json, exit_code=EXIT_USAGE)
+        print_error(str(exc), parse_json, exit_code=EXIT_USAGE)
         return EXIT_USAGE
     except SystemExit as exc:  # --help
         return int(exc.code or 0)
@@ -2406,7 +2410,7 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "version", False):
             args.command = "version"
         else:
-            print_error("a command is required", env_json, exit_code=EXIT_USAGE)
+            print_error("a command is required", parse_json, exit_code=EXIT_USAGE)
             return EXIT_USAGE
     json_mode = bool(getattr(args, "json", False)) or env_json
 

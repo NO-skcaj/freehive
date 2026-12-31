@@ -42,7 +42,16 @@ BUILTIN_IDS = (
     "gemini",
     "cohere",
     "nvidia",
-    "sambanova",
+    "cloudflare",
+    "sea-lion",
+    "typhoon",
+    "freeinference",
+    "ovhcloud",
+    "mixlayer",
+    "pollinations",
+    "ai-horde",
+    "databricks",
+    "novai",
     "ollama",
     "freebuff",
 )
@@ -60,7 +69,18 @@ PROVIDER_ENV_KEYS = (
     "COHERE_API_KEY",
     "NVIDIA_API_KEY",
     "NVIDIA_NIM_API_KEY",
-    "SAMBANOVA_API_KEY",
+    "CLOUDFLARE_API_TOKEN",
+    "SEA_LION_API_KEY",
+    "TYPHOON_API_KEY",
+    "OPENTYPHOON_API_KEY",
+    "FREEINFERENCE_API_KEY",
+    "OVHCLOUD_AI_API_KEY",
+    "MIXLAYER_API_KEY",
+    "POLLINATIONS_API_KEY",
+    "AI_HORDE_API_KEY",
+    "DATABRICKS_TOKEN",
+    "DATABRICKS_API_TOKEN",
+    "NOVAI_API_KEY",
     "OLLAMA_API_KEY",
     "FREEBUFF_FREE_API_KEY",
     "AMP_API_KEY",
@@ -147,7 +167,7 @@ class Env:
                 "XDG_CONFIG_HOME": str(self.config_dir),
                 "FH_BACKEND": backend,
                 "FH_CONFIG": str(self.config_file),
-                "FH_FAKE_DELAY": "0.2",
+                "FH_FAKE_DELAY": "0.03",
                 "FH_MAX_CONCURRENT": "3",
                 "FH_RUN_TIMEOUT": "20",
                 "FH_DELEGATE_TIMEOUT": "20",
@@ -206,12 +226,38 @@ class Env:
             raise AssertionError(f"service start failed: rc={proc.returncode} out={proc.stdout} err={proc.stderr}")
 
     def close(self) -> None:
+        pid_file = self.app_data / "service.pid"
         try:
-            self.run("service", "stop", "--json", timeout=15.0)
+            pid = int(pid_file.read_text().strip())
         except Exception:
+            pid = None
+        if pid is not None:
+            # Fast test cleanup: ask the daemon to stop and wait for the pid
+            # to disappear. Tests that check `fh service stop` still call it.
             try:
-                pid = int((self.app_data / "service.pid").read_text().strip())
-                os.kill(pid, signal.SIGKILL)
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pid = None
+            except Exception:
+                pid = None
+            if pid is not None:
+                deadline = time.time() + 3.0
+                while time.time() < deadline:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    except Exception:
+                        break
+                    time.sleep(0.02)
+                else:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except Exception:
+                        pass
+        else:
+            try:
+                self.run("service", "stop", "--json", timeout=15.0)
             except Exception:
                 pass
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -226,7 +272,7 @@ def _parse_json(text: str):
         return None
 
 
-def poll(predicate, timeout: float = 10.0, interval: float = 0.05):
+def poll(predicate, timeout: float = 10.0, interval: float = 0.02):
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
@@ -343,70 +389,33 @@ class E2ETests(unittest.TestCase):
         proc = self.env.run("wait", run_id, "--json", timeout=timeout + 5)
         data = _parse_json(proc.stdout)
         return proc.returncode, data
-    def start_plan_and_approve(self, instance: str = "demo", prompt: str = "test goal", extra: tuple[str, ...] = ()) -> dict:
-        """Start a plan, poll until draft/failed, assert draft, then approve and return."""
-        rc, data, out, err = self.env.run_json(
-            "instance", "create", instance, *extra
-        )
-        self.assertEqual(rc, 0, out + err)
+    def approve_plan_when_ready(
+        self, base: str, token: str, project: str, timeout: float = 25.0
+    ) -> dict:
+        """Wait for planning to finish, then approve the plan so tasks can run.
 
-        # Start the plan
-        code, started = self.env.run_json(
-            "plan", instance, prompt, *extra
-        )
-        self.assertEqual(code, 200, started)
-
-        # Poll until draft or failed
-        def is_draft_or_failed():
-            code, view = http_json(
-                "GET",
-                f"{web_base}/api/projects/{instance}",
-                token=web_token,
-            )
+        Plans stop in awaiting_approval so a person can review them first. If
+        planning failed or the plan is already final, leave it alone.
+        """
+        def waiting():
+            code, view = http_json("GET", f"{base}/api/projects/{project}", token=token)
             if code != 200:
                 return None
-            plan = view.get("project", {}).get("plan")
-            if plan and plan.get("status") in ("draft", "failed"):
+            plan = (view.get("project") or {}).get("plan") or {}
+            if plan.get("status") in ("awaiting_approval", "draft", "succeeded", "failed"):
                 return plan
             return None
 
-        try:
-            plan = poll(is_draft_or_failed, timeout=30.0)
-        except AssertionError:
-            self.fail(f"Plan did not reach draft or failed within timeout")
-
-        self.assertEqual(plan["status"], "draft",
-                         f"Expected draft, got {plan.get('status')}")
-
-        # Now approve (plans with shell tests need explicit review confirmation)
-        code, approved = http_json(
-            "POST",
-            f"{web_base}/api/projects/{instance}/plan/approve",
-            token=web_token,
-            body={"reviewed_shell_tests": True},
-        )
-        self.assertEqual(code, 200, approved)
-
-        # Poll until succeeded or failed
-        def is_final():
-            code, view = http_json(
-                "GET",
-                f"{web_base}/api/projects/{instance}",
-                token=web_token,
+        plan = poll(waiting, timeout=timeout)
+        if plan.get("status") in ("awaiting_approval", "draft"):
+            code, approved = http_json(
+                "POST",
+                f"{base}/api/projects/{project}/plan/approve",
+                token=token,
+                body={"reviewed_shell_tests": True},
             )
-            if code != 200:
-                return None
-            plan = view.get("project", {}).get("plan")
-            if plan and plan.get("status") in ("succeeded", "failed"):
-                return plan
-            return None
-
-        try:
-            final_plan = poll(is_final, timeout=60.0)
-        except AssertionError:
-            self.fail(f"Plan did not reach final status within timeout")
-
-        return final_plan
+            self.assertEqual(code, 200, approved)
+        return plan
 
 
 
@@ -2258,6 +2267,7 @@ class E2ETests(unittest.TestCase):
         )
         self.assertEqual(code, 200, started)
         self.assertTrue(started["started"])
+        self.approve_plan_when_ready(base, token, "plan-demo")
 
         def plan_done():
             code, data = http_json("GET", base + "/api/projects/plan-demo", token=token)
@@ -2326,6 +2336,7 @@ class E2ETests(unittest.TestCase):
             body={"goal": "FAKE_PLAN: build a TUI planned app."},
         )
         self.assertEqual(code, 200, started2)
+        self.approve_plan_when_ready(base, token, "tui-plan")
 
         def tui_plan_done():
             code, data = http_json("GET", base + "/api/projects/tui-plan", token=token)
@@ -2775,7 +2786,9 @@ class E2ETests(unittest.TestCase):
         self.assertEqual(by_id["gemini"]["base_url"], "https://generativelanguage.googleapis.com/v1beta/openai")
         self.assertEqual(by_id["cohere"]["base_url"], "https://api.cohere.ai/compatibility/v1")
         self.assertEqual(by_id["nvidia"]["base_url"], "https://integrate.api.nvidia.com/v1")
-        self.assertEqual(by_id["sambanova"]["base_url"], "https://api.sambanova.ai/v1")
+        self.assertEqual(by_id["ovhcloud"]["base_url"], "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1")
+        self.assertEqual(by_id["pollinations"]["base_url"], "https://text.pollinations.ai")
+        self.assertEqual(by_id["ai-horde"]["base_url"], "https://oai.aihorde.net/v1")
 
         # omp headless delegation, model selection, tool events and usage.
         rc, deleg, out, err = self.env.run_json(
@@ -3293,8 +3306,8 @@ class E2ETests(unittest.TestCase):
             self.assertIn(action, proc.stdout)
         proc = self.env.run("web", "--help")
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("--port", proc.stdout)
-        self.assertIn("--token", proc.stdout)
+        self.assertIn("--json", proc.stdout)
+        self.assertIn("usage: fh web", proc.stdout)
         proc = self.env.run("tui", "list")
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
@@ -3520,6 +3533,7 @@ class E2ETests(unittest.TestCase):
             body={"plan_path": "plans/orchestrator.md"},
         )
         self.assertEqual(code, 200, started)
+        self.approve_plan_when_ready(base, token, "plan-files-demo")
 
         def plan_done():
             code, data = http_json("GET", base + "/api/projects/plan-files-demo", token=token)
@@ -3678,6 +3692,7 @@ class E2ETests(unittest.TestCase):
             body={"goal": "Plan with a dependency"},
         )
         self.assertEqual(code, 200, started)
+        self.approve_plan_when_ready(base, token, "controls-demo")
 
         def project_view():
             code, data = http_json("GET", base + "/api/projects/controls-demo", token=token)
@@ -3903,6 +3918,7 @@ class E2ETests(unittest.TestCase):
             "POST", base + "/api/projects/write-demo/plan", token=token, body={"goal": "Change files."}
         )
         self.assertEqual(code, 200, started)
+        self.approve_plan_when_ready(base, token, "write-demo")
 
         approval = poll(
             lambda: next(
@@ -3989,6 +4005,7 @@ class E2ETests(unittest.TestCase):
             body={"goal": "Wait for the slow orchestrator."},
         )
         self.assertEqual(code, 200, started)
+        self.approve_plan_when_ready(base, token, "unbounded-demo")
 
         def plan_done():
             code, data = http_json("GET", base + "/api/projects/unbounded-demo", token=token)
@@ -4170,7 +4187,6 @@ class E2ETests(unittest.TestCase):
             "ov-run-provider", "ov-run-model", "pj-new-model", "pj-orch-model",
             "pj-agent-provider", "pj-agent-model", "ag-provider", "ag-model",
             "ag-run-provider", "ag-run-model", "sd-provider", "sd-model",
-            "sc-provider", "sc-model", "us-provider", "us-model",
             "st-default-provider", "st-provider-order",
         )
         for select_id in select_ids:
@@ -4278,6 +4294,7 @@ class E2ETests(unittest.TestCase):
                 body={"goal": goal},
             )
             self.assertEqual(code, 200, started)
+            self.approve_plan_when_ready(base, token, "failsafe-demo", timeout=25.0)
 
             def plan_done():
                 code, data = http_json(
@@ -4473,6 +4490,7 @@ class E2ETests(unittest.TestCase):
             body={"goal": "Continue the task after a failure."},
         )
         self.assertEqual(code, 200, started)
+        self.approve_plan_when_ready(base, token, "continue-demo")
 
         def plan_done():
             code, data = http_json(
@@ -4551,7 +4569,15 @@ class E2ETests(unittest.TestCase):
         code, approvals_after = http_json("GET", base + "/api/approvals", token=token)
         self.assertEqual(code, 200, approvals_after)
         self.assertTrue(approvals_after["always_approve"])
+        # Shell commands always wait for a person, even when always_approve is on.
         _, run_id = self.run_prompt("demo", "SHELL: echo persisted-auto-approved")
+        rc, wait_data = self.wait_run(run_id)
+        self.assertEqual(rc, 6, wait_data)
+        req_id = wait_data["approval"]["id"]
+        code, approved_req = http_json(
+            "POST", base + f"/api/approvals/{req_id}/approve", token=token, body={}
+        )
+        self.assertEqual(code, 200, approved_req)
         rc, wait_data = self.wait_run(run_id)
         self.assertEqual(rc, 0, wait_data)
         rc, result, _, _ = self.env.run_json("result", run_id)

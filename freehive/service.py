@@ -1617,11 +1617,27 @@ class Service:
             )
 
     @staticmethod
-    def _provider_rpc_error(exc: ProviderError) -> RpcError:
-        data = dict(exc.data)
-        if exc.hint:
-            data.setdefault("hint", exc.hint)
-        return RpcError(exc.message, exc.exit_code, exc.kind, data)
+    def _provider_rpc_error(exc: ProviderError | ModelCallError) -> RpcError:
+        raw_data = getattr(exc, "data", None)
+        data = dict(raw_data) if isinstance(raw_data, dict) else {}
+        hint = getattr(exc, "hint", None)
+        if hint:
+            data.setdefault("hint", hint)
+        exit_code = getattr(exc, "exit_code", None)
+        if not isinstance(exit_code, int):
+            exit_code = EXIT_RUN_FAILED if isinstance(exc, ModelCallError) else EXIT_ERROR
+        kind = getattr(exc, "kind", None) or "provider_error"
+        message = getattr(exc, "message", None) or str(exc)
+        if isinstance(exc, ModelCallError):
+            if exc.provider:
+                data.setdefault("provider", exc.provider)
+            if exc.model:
+                data.setdefault("model", exc.model)
+            if exc.status is not None:
+                data.setdefault("http_status", exc.status)
+            if exc.retry_after is not None:
+                data.setdefault("retry_after", exc.retry_after)
+        return RpcError(message, exit_code, kind, data)
 
     def _unique_id(self, prefix: str, exists: Any) -> str:
         for _ in range(20):
@@ -1678,6 +1694,14 @@ class Service:
 
     async def rpc_providers_test(self, params: dict[str, Any], conn: Connection) -> dict[str, Any]:
         provider = self._optional_provider(params)
+        mode = str(params.get("mode") or "health").strip().lower()
+        if mode not in ("health", "full"):
+            raise RpcError(
+                f"Unknown provider test mode '{mode}'.",
+                EXIT_USAGE,
+                "invalid_params",
+                {"hint": "Use 'health' (GET /models only) or 'full' (also send a test prompt)."},
+            )
         if provider and is_agentic_provider(provider):
             view = self._agentic_provider_view(provider)
             ok = bool(view["ready"])
@@ -1685,6 +1709,7 @@ class Service:
                 "provider": provider,
                 "ok": ok,
                 "status": "ok" if ok else "unavailable",
+                "mode": mode,
                 "models": [view["default_model"]],
                 "model_count": 1,
                 "latency_ms": 0,
@@ -1694,7 +1719,7 @@ class Service:
                 result["error"] = f"{view['label']} binary not found."
                 result["error_type"] = "unavailable"
                 result["hint"] = view["hint"]
-            return {"ok": ok, "results": [result]}
+            return {"ok": ok, "mode": mode, "results": [result]}
         self._validate_provider_id(provider)
         if provider:
             ids = [provider]
@@ -1706,7 +1731,7 @@ class Service:
         results: list[dict[str, Any]] = []
         for pid in ids:
             try:
-                result = await asyncio.to_thread(self.registry.probe, pid, timeout)
+                result = await asyncio.to_thread(self.registry.probe, pid, timeout, mode=mode)
             except ProviderError as exc:
                 raise self._provider_rpc_error(exc) from exc
             results.append(result)
@@ -1754,7 +1779,7 @@ class Service:
                         message=result.get("error"),
                     )
         ok = bool(results) and all(bool(r.get("ok")) for r in results)
-        return {"ok": ok, "results": results}
+        return {"ok": ok, "mode": mode, "results": results}
 
     async def rpc_providers_reset(self, params: dict[str, Any], conn: Connection) -> dict[str, Any]:
         provider = self._optional_provider(params)
@@ -4107,7 +4132,7 @@ class Service:
         model = str(project.get("orchestrator_model") or "").strip() or None
         cwd = project["directory"]
         full_prompt = system_prompt + "\n\n" + prompt
-        timeout = float(self.cfg["delegate_timeout"])
+        provider_timeout = max(1.0, float(self.cfg.get("provider_timeout") or 600.0))
         if orch == PROJECT_ORCHESTRATOR_DEFAULT:
             if self._provider_ready("freebuff"):
                 orch = "freebuff"
@@ -4120,7 +4145,7 @@ class Service:
                 res = await self._tui_delegate(
                     full_prompt,
                     role_name="planner",
-                    total_timeout=None,
+                    total_timeout=provider_timeout,
                     cwd=cwd,
                 )
             else:
@@ -4128,7 +4153,7 @@ class Service:
                     orch,
                     full_prompt,
                     role_name="planner",
-                    total_timeout=timeout,
+                    total_timeout=provider_timeout,
                     cwd=cwd,
                     model=model if agent_allows_model(orch) else None,
                 )
@@ -4154,8 +4179,7 @@ class Service:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ]
-        provider_timeout = max(1.0, float(self.cfg.get("provider_timeout") or 600.0))
-        call_timeout = min(timeout, provider_timeout)
+        call_timeout = provider_timeout
         transient = {"network", "timeout", "server", "rate_limit"}
         last_error: ModelCallError | None = None
         for target in targets:
@@ -5987,12 +6011,17 @@ class Service:
                 )
                 if not all_succeeded:
                     break
+                combined_answer = "\n\n".join(
+                    str(task.get("answer") or "").strip()
+                    for task in tasks
+                    if str(task.get("answer") or "").strip()
+                )
                 verification = await verify.run_tests(
                     workspace,
                     plan.get("tests") or [],
                     requirements=plan.get("requirements") or [],
                     tasks_ok=True,
-                    answer="",
+                    answer=combined_answer,
                 )
                 plan["verification"] = verification
                 if verification.get("passed"):
@@ -6011,6 +6040,10 @@ class Service:
                     len(tasks),
                     plan["test_restarts"],
                 )
+                if plan["test_restarts"] >= self._task_test_failure_limit():
+                    all_succeeded = False
+                    self.db.set_project_plan(project_name, plan, time.time())
+                    break
                 for task in tasks:
                     self._remove_plan_context_files({"tasks": [task]})
                     self._reset_plan_task(task, complete=True, fresh_counters=True)

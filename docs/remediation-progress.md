@@ -58,10 +58,33 @@ Branch: `remediation` (from `f2e65f5` + `wip: pre-remediation snapshot`).
 - Phase 6.3 (partial): `.agents/skills/freehive/SKILL.md` and
   `references/reference.md` restored frontmatter and command lists.
 
+### PLAN v2 Phase 1.1 — e2e suite green
+- Triage recorded in `OMP-planning/e2e-triage.md`. The restored suite now runs
+  45/45 in ~57 s (was 189 s with 17 failures and 2 errors).
+- Real code bugs fixed by the triage:
+  - `agents.agent_env` used `scrub_secret_env` without importing it.
+  - `_provider_rpc_error` crashed on `ModelCallError` (no `.data`); it now
+    handles both `ProviderError` and `ModelCallError`.
+  - `rpc_providers_test` ignored `mode`; it now validates, forwards and returns
+    `mode`.
+  - Plan verification now uses the combined task answers for plan-level
+    answer tests, and plan test restarts are capped instead of looping.
+  - Orchestrator calls use `provider_timeout` (finite) instead of
+    `delegate_timeout`; `fh` parse errors print JSON when `--json` is before
+    `--`.
+- Stale test expectations updated: current built-in provider list, current web
+  dashboard select ids, plan approval step before polling plans, `fh web` help,
+  and shell requests wait for a person even with `always_approve` on.
+- Test speed: default fake delay 0.03 s, faster service start/stop polling, TUI
+  poll interval 0.05 s, faster cleanup (direct SIGTERM in test teardown).
+- Hive3D: per-worker GPU resource disposal on removal; API fetch 10 s timeout.
+
 ## Still open (not done in this pass)
-- Phase 1.4 lint gates (ruff/mypy) and e2e green: e2e suite still has
-  pre-existing failures in this environment (e.g. providers/web sections);
-  test_26 and test_40 pass after this pass.
+- PLAN v2 Phase 1 remaining: legacy plan code deletion (1.3), lifecycle
+  hardening (1.4), approval/always_approve removal (1.5), web XSS/auth rewrite
+  (1.6), keystore atomicity (1.7), shared auth status/guide provider list (1.9),
+  adapter packaging (1.10), CI lint/type gates (1.11).
+- Phase 1.4 lint gates (ruff/mypy) not installed locally; CI gates not added yet.
 - Phase 2B: externalize `webui.py` HTML into static assets, delegated events,
   strict CSP, cookie session auth, remove `?token=`.
 - Phase 2C remaining: `TuiSession.close` single-owner state machine, tmux orphan

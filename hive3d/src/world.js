@@ -1484,6 +1484,29 @@ export function createHiveWorld(options) {
       id: model.id,
       model,
       root,
+      dispose() {
+        const sharedGeos = new Set(Object.values(shared.geos));
+        const sharedMats = new Set(Object.values(shared.mats));
+        const geos = new Set();
+        const mats = new Set();
+        const textures = new Set();
+        root.traverse((obj) => {
+          if (obj.geometry && !sharedGeos.has(obj.geometry)) geos.add(obj.geometry);
+          if (obj.material) {
+            const list = Array.isArray(obj.material) ? obj.material : [obj.material];
+            for (const material of list) {
+              if (!sharedMats.has(material)) mats.add(material);
+              for (const key in material) {
+                const value = material[key];
+                if (value && value.isTexture) textures.add(value);
+              }
+            }
+          }
+        });
+        geos.forEach((geometry) => geometry.dispose());
+        mats.forEach((material) => material.dispose());
+        textures.forEach((texture) => texture.dispose());
+      },
       state: null,
       selected: false,
       aimed: false,
@@ -1884,6 +1907,7 @@ export function createHiveWorld(options) {
     for (const [id, worker] of workers) {
       if (!desired.has(id)) {
         scene.remove(worker.root);
+        if (worker.dispose) worker.dispose();
         workers.delete(id);
       }
     }

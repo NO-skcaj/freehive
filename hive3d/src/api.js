@@ -38,9 +38,13 @@ async function parseResponse(response) {
   return data;
 }
 
+const REQUEST_TIMEOUT_MS = 10000;
+
 async function apiRequest(method, path, body, token) {
   const headers = { 'X-FH-Token': token || '', Accept: 'application/json' };
-  const init = { method, cache: 'no-store', headers };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const init = { method, cache: 'no-store', headers, signal: controller.signal };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -49,9 +53,16 @@ async function apiRequest(method, path, body, token) {
   try {
     response = await fetch(path, init);
   } catch (e) {
-    const err = new Error('Could not reach the FreeHive service.');
-    err.offline = true;
+    const err = new Error(
+      e && e.name === 'AbortError'
+        ? 'The FreeHive service did not respond within 10 seconds.'
+        : 'Could not reach the FreeHive service.'
+    );
+    err.offline = !(e && e.name === 'AbortError');
+    err.timeout = !!(e && e.name === 'AbortError');
     throw err;
+  } finally {
+    clearTimeout(timer);
   }
   return parseResponse(response);
 }

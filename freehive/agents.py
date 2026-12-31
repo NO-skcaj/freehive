@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from . import keychain
-from .common import MAX_LINE, SUBAGENT_ROLES, dedupe, preview
+from .common import MAX_LINE, SUBAGENT_ROLES, dedupe, preview, scrub_secret_env
 
 AGENT_IDS = ("freehive", "freebuff-tui", "omp", "amp", "interpreter")
 CLI_AGENT_IDS = ("omp", "amp", "interpreter")
