@@ -415,8 +415,9 @@ def load_config() -> dict[str, Any]:
         root_path = Path.home() / root_path
     cfg["projects_root"] = os.path.realpath(str(root_path))
     cfg["web_host"] = str(cfg.get("web_host") or "127.0.0.1").strip() or "127.0.0.1"
+    raw_port = cfg.get("web_port")
     try:
-        web_port = int(cfg.get("web_port"))
+        web_port = int(raw_port) if raw_port is not None else 8787
     except (TypeError, ValueError):
         web_port = 8787
     cfg["web_port"] = web_port if 0 <= web_port <= 65535 else 8787
@@ -561,7 +562,8 @@ class RpcError(Exception):
 
 
 def error_from_jsonrpc(error: dict[str, Any]) -> RpcError:
-    data = error.get("data") if isinstance(error.get("data"), dict) else {}
+    raw_data = error.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
     exit_code = data.get("exit_code")
     if not isinstance(exit_code, int):
         exit_code = EXIT_ERROR

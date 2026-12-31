@@ -363,10 +363,10 @@ def apply_plan_edits(plan: dict[str, Any], params: dict[str, Any]) -> dict[str, 
         updated["requirements"] = requirements
     tests_value = verify.first_field(params, verify.TEST_KEYS)
     if tests_value is not None:
-        requirements = updated.get("requirements")
-        if not isinstance(requirements, list):
-            requirements = []
-        tests = verify.normalize_tests(_as_test_value(tests_value), requirements)
+        plan_requirements = updated.get("requirements")
+        if not isinstance(plan_requirements, list):
+            plan_requirements = []
+        tests = verify.normalize_tests(_as_test_value(tests_value), plan_requirements)
         if not tests:
             raise ValueError("plan tests cannot be empty")
         updated["tests"] = tests
@@ -384,12 +384,14 @@ def apply_plan_edits(plan: dict[str, Any], params: dict[str, Any]) -> dict[str, 
     if not isinstance(updated.get("tests"), list) or not updated.get("tests"):
         updated["tests"] = verify.fallback_plan_tests(updated["requirements"])
     if not updated.get("document"):
+        raw_tasks = updated.get("tasks")
+        tasks_for_document: list[dict[str, Any]] = raw_tasks if isinstance(raw_tasks, list) else []
         updated["document"] = fallback_document(
             request_text,
             str(updated.get("summary") or ""),
             updated.get("requirements") or [],
             updated.get("tests") or [],
-            updated.get("tasks") if isinstance(updated.get("tasks"), list) else [],
+            tasks_for_document,
         )
     updated["updated_at"] = iso_time(time.time())
     return updated

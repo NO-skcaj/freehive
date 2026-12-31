@@ -481,7 +481,7 @@ class Database:
             (session_id, run_id, ts, ev_type, payload),
         )
         return {
-            "seq": int(cur.lastrowid),
+            "seq": int(cur.lastrowid or 0),
             "session_id": session_id,
             "run_id": run_id,
             "ts": ts,

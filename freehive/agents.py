@@ -229,7 +229,7 @@ def provider_key_env(registry: Any) -> dict[str, str]:
 
 def agent_env(agent: str, registry: Any) -> tuple[dict[str, str], list[str]]:
     """Build a child environment for an external agent and return secret values to redact."""
-    env = scrub_secret_env(os.environ)
+    env = scrub_secret_env(dict(os.environ))
     for name in list(env):
         if name.startswith(("FH_", "FREEHIVE_")):
             env.pop(name, None)
@@ -324,7 +324,7 @@ class CliAgentTask:
         model: str | None = None,
         history: list[dict[str, str]] | None = None,
         env: dict[str, str] | None = None,
-        log: Callable[..., None] | None = None,
+        log: Any = None,
     ) -> None:
         self.agent = str(agent).strip().lower()
         self.cwd = cwd
@@ -535,7 +535,8 @@ class CliAgentTask:
                     last_error = error_message.strip()
                 if joined and stop_reason != "error":
                     final_text = joined
-                raw_usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
+                raw_usage_value = message.get("usage")
+                raw_usage: dict[str, Any] = raw_usage_value if isinstance(raw_usage_value, dict) else {}
                 mapped: dict[str, int] = {}
                 input_tokens = raw_usage.get("input")
                 output_tokens = raw_usage.get("output")
@@ -742,7 +743,7 @@ class ExternalAgentBridge:
         model: str | None,
         registry: Any,
         timeout: float = 1800.0,
-        log: Callable[..., None] | None = None,
+        log: Any = None,
     ) -> None:
         self.run_id = run_id
         self.session_id = session_id

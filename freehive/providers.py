@@ -1218,7 +1218,8 @@ def chat_completion(
             model=model,
             rate_limit=rate_limit,
         )
-    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    raw_message = choice.get("message")
+    message: dict[str, Any] = raw_message if isinstance(raw_message, dict) else {}
     content = message.get("content")
     if isinstance(content, list):
         parts = []
@@ -1266,7 +1267,8 @@ class ProviderRegistry:
         self.cfg = cfg
         self.warnings: list[str] = []
         builtins = _builtin_providers()
-        raw_cfg = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+        raw_cfg_value = cfg.get("providers")
+        raw_cfg: dict[str, Any] = raw_cfg_value if isinstance(raw_cfg_value, dict) else {}
         normalized_raw: dict[str, dict[str, Any]] = {}
         for key, value in raw_cfg.items():
             lower = str(key).strip().lower()
@@ -1348,13 +1350,13 @@ class ProviderRegistry:
                 }
             )
         if not creds:
-            key, var = keychain.env_key(p["api_key_env"])
-            if key:
+            env_key, env_var = keychain.env_key(p["api_key_env"])
+            if env_key:
                 creds.append(
                     {
-                        "key": key,
+                        "key": env_key,
                         "source": "environment",
-                        "env_var": var,
+                        "env_var": env_var,
                         "name": keychain.DEFAULT_ACCOUNT,
                         "id": self.account_id(provider_id, keychain.DEFAULT_ACCOUNT),
                     }

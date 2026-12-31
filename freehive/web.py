@@ -341,20 +341,20 @@ def handle_get(app: WebServer, segs: list[str], query: dict[str, list[str]]) -> 
         if run_data.get("type") != "run":
             raise ApiError(404, f"run '{run_id}' not found", kind="not_found")
         session_id = run_data.get("session_id")
-        events: list[dict[str, Any]] = []
+        run_events: list[dict[str, Any]] = []
         if session_id:
             with contextlib.suppress(ApiError):
                 all_events = rpc("logs.get", {"session": session_id}).get("events") or []
-                events = [ev for ev in all_events if ev.get("run_id") == run_id]
+                run_events = [ev for ev in all_events if ev.get("run_id") == run_id]
         result = None
         if run_data.get("status") in TERMINAL_RUN_STATUSES:
             with contextlib.suppress(ApiError):
                 result = rpc("result.get", {"run": run_id})
-        return {"run": run_data, "events": events, "result": result}
+        return {"run": run_data, "events": run_events, "result": result}
     if segs == ["api", "settings"]:
         return rpc("settings.get", {})
     if segs == ["api", "notifications"]:
-        params: dict[str, Any] = {}
+        params = {}
         if query.get("limit"):
             params["limit"] = query["limit"][0]
         if (query.get("unread") or ["0"])[0] in ("1", "true", "yes"):
@@ -390,7 +390,7 @@ def handle_get(app: WebServer, segs: list[str], query: dict[str, list[str]]) -> 
     if segs == ["api", "providers"]:
         return rpc("providers.list", {})
     if segs == ["api", "auth"]:
-        params: dict[str, Any] = {}
+        params = {}
         if query.get("provider"):
             params["provider"] = query["provider"][0]
         return rpc("auth.status", params)
@@ -425,6 +425,7 @@ def handle_get(app: WebServer, segs: list[str], query: dict[str, list[str]]) -> 
 
 
 def handle_post(app: WebServer, segs: list[str], body: dict[str, Any]) -> Any:
+    params: dict[str, Any]
     if segs == ["api", "service", "restart"]:
         if app.restart_handler is not None:
             try:

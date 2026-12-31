@@ -61,7 +61,7 @@ class NodeBridge:
         fallback: bool = False,
         subagent_targets: list[dict[str, Any]] | None = None,
         roles: dict[str, Any] | None = None,
-        log: Callable[..., None] | None = None,
+        log: Any = None,
         redact_keys: list[str] | None = None,
         script: str = "agent.mjs",
         extra_system: str = "",
@@ -276,7 +276,7 @@ class FakeBridge:
                 if not fut.done():
                     fut.set_result("cancelled")
         elif mtype == "approval_response":
-            fut = self.pending.pop(str(message.get("id")), None)
+            fut = self.pending.pop(str(message.get("id")), None)  # type: ignore[arg-type]
             if fut is not None and not fut.done():
                 fut.set_result(bool(message.get("approved")))
 
@@ -304,7 +304,7 @@ class FakeBridge:
         self.queue.put_nowait({"type": "event", "event": event})
 
     def _result(self, **fields: Any) -> None:
-        payload = {
+        payload: dict[str, Any] = {
             "type": "result",
             "status": "failed",
             "answer": "",
@@ -537,7 +537,7 @@ class TuiBridge:
         timeout: float = 1800.0,
         rows: int = DEFAULT_ROWS,
         cols: int = DEFAULT_COLS,
-        log: Callable[..., None] | None = None,
+        log: Any = None,
     ) -> None:
         self.run_id = run_id
         self.session_id = session_id

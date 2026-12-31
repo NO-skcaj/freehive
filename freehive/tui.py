@@ -514,16 +514,16 @@ class TerminalScreen:
                     self.grid.pop(self.r)
                     self.grid.insert(self._scroll_bottom, [Cell() for _ in range(self.cols)])
         elif final == "P":
-            row = self.grid[self.r]
+            grid_row = self.grid[self.r]
             n = min(p(0, 1), self.cols - self.c)
-            del row[self.c : self.c + n]
-            row.extend(Cell() for _ in range(n))
+            del grid_row[self.c : self.c + n]
+            grid_row.extend(Cell() for _ in range(n))
         elif final == "@":
-            row = self.grid[self.r]
+            grid_row = self.grid[self.r]
             n = min(p(0, 1), self.cols - self.c)
             for _ in range(n):
-                row.insert(self.c, Cell())
-                row.pop()
+                grid_row.insert(self.c, Cell())
+                grid_row.pop()
         elif final == "S":
             self._scroll_up(p(0, 1))
         elif final == "T":
@@ -734,7 +734,8 @@ def _chat_meta_count(chat_dir: Path) -> int | None:
 def normalize_chat_message(msg: dict[str, Any]) -> dict[str, Any]:
     variant = str(msg.get("variant") or "")
     role = "user" if variant == "user" else ("assistant" if variant == "ai" else (variant or "message"))
-    blocks = msg.get("blocks") if isinstance(msg.get("blocks"), list) else []
+    raw_blocks = msg.get("blocks")
+    blocks: list[Any] = raw_blocks if isinstance(raw_blocks, list) else []
     texts: list[str] = []
     reasoning_parts: list[str] = []
     tools: list[dict[str, Any]] = []
@@ -756,15 +757,15 @@ def normalize_chat_message(msg: dict[str, Any]) -> dict[str, Any]:
                     "output": block.get("output") if isinstance(block.get("output"), (dict, list, str)) else None,
                 }
             )
-    content = msg.get("content")
+    content_value: Any = msg.get("content")
     if role == "user":
         # Freebuff stores long prompts as text attachments with an empty
         # ``content`` field. Merge content, input text blocks and attachments
         # so prompt matching and chat views always see the full prompt.
         parts: list[str] = []
         candidates: list[str] = []
-        if content is not None:
-            candidates.append(str(content))
+        if content_value is not None:
+            candidates.append(str(content_value))
         candidates.extend(texts)
         attachments = msg.get("textAttachments")
         if isinstance(attachments, list):
@@ -781,8 +782,8 @@ def normalize_chat_message(msg: dict[str, Any]) -> dict[str, Any]:
         text = "\n\n".join(parts)
     else:
         text = "".join(texts).strip()
-        if not text and isinstance(content, str):
-            text = content.strip()
+        if not text and isinstance(content_value, str):
+            text = content_value.strip()
     return {
         "role": role,
         "id": msg.get("id"),
@@ -859,7 +860,7 @@ class TuiSession:
         agent_session_id: str | None = None,
         instance: str | None = None,
         meta: dict[str, Any] | None = None,
-        log: Callable[..., None] | None = None,
+        log: Any = None,
         on_exit: Callable[[dict[str, Any]], None] | None = None,
         backend: str = "pty",
         tmux_name: str | None = None,
@@ -1018,7 +1019,8 @@ class TuiSession:
             if missing or info.get("dead"):
                 with contextlib.suppress(Exception):
                     self._capture_tmux(force=True)
-                code = info.get("status") if isinstance(info.get("status"), int) else None
+                status_value = info.get("status")
+                code: int | None = status_value if isinstance(status_value, int) else None
                 signal_value = info.get("signal")
                 if code is None and isinstance(signal_value, int) and signal_value:
                     code = -signal_value
@@ -1363,7 +1365,7 @@ class TuiManager:
 
     def __init__(
         self,
-        log: Callable[..., None] | None = None,
+        log: Any = None,
         on_exit: Callable[[dict[str, Any]], None] | None = None,
         *,
         backend: str | None = None,
@@ -1491,9 +1493,11 @@ class TuiManager:
             session._tmux_last_text = text
             session.screen.load_text(text)
             session.revision = 1
-            session.pid = int(info["pid"]) if isinstance(info.get("pid"), int) else None
+            pid_value = info.get("pid")
+            session.pid = int(pid_value) if isinstance(pid_value, int) else None
             if info.get("dead"):
-                code = info.get("status") if isinstance(info.get("status"), int) else None
+                status_value = info.get("status")
+                code: int | None = status_value if isinstance(status_value, int) else None
                 session._mark_exited(code)
                 session._exit_notified = True
             else:
@@ -1785,7 +1789,7 @@ class FreebuffTuiTask:
         history: list[dict[str, str]] | None = None,
         ready_timeout: float = 30.0,
         poll_interval: float = 0.05,
-        log: Callable[..., None] | None = None,
+        log: Any = None,
     ) -> None:
         self.manager = manager
         self.cwd = cwd
@@ -2142,7 +2146,7 @@ class FreebuffTuiTask:
                         return await self._answer_result(chat_data, done_msg, started, on_event)
                     return self._finish(
                         "timeout",
-                        f"Freebuff TUI did not finish within {float(timeout):g}s. {self._screen_tail(session)}",
+                        f"Freebuff TUI did not finish within {float(timeout or 0.0):g}s. {self._screen_tail(session)}",
                         started,
                     )
                 await asyncio.sleep(self.poll_interval)

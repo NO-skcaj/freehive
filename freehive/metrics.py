@@ -676,7 +676,7 @@ class MetricsStore:
                 updates["error"] = cleaned_error
             if raw is not None:
                 updates["raw"] = _json_text(raw)
-            for name, value in (
+            for field_name, field_value in (
                 ("worker_provider", worker_provider),
                 ("worker_model", worker_model),
                 ("worker_account", worker_account),
@@ -686,8 +686,12 @@ class MetricsStore:
                 ("reviewer_account", reviewer_account),
                 ("reviewer_agent", reviewer_agent),
             ):
-                if value is not None:
-                    updates[name] = _norm_lower(value) if name.endswith(("provider", "account", "agent")) else _norm(value)
+                if field_value is not None:
+                    updates[field_name] = (
+                        _norm_lower(field_value)
+                        if field_name.endswith(("provider", "account", "agent"))
+                        else _norm(field_value)
+                    )
             assignments = ", ".join(f"{name} = ?" for name in updates)
             self.db.conn.execute(
                 f"UPDATE task_reviews SET {assignments} WHERE id = ?",

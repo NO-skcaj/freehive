@@ -377,7 +377,8 @@ def format_event_human(ev: dict[str, Any]) -> str | None:
     ts = iso_time(ev.get("ts"))
     run_id = ev.get("run_id") or "-"
     etype = ev.get("type") or "event"
-    data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+    raw_data = ev.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
     if etype == "reasoning_delta":
         return None
     detail = ""
@@ -423,7 +424,7 @@ def format_event_human(ev: dict[str, Any]) -> str | None:
         if data.get("error"):
             detail += f" error={preview(data.get('error'), 160)}"
         if data.get("elapsed_ms") is not None:
-            detail += f" elapsed={format_duration(float(data.get('elapsed_ms')) / 1000.0)}"
+            detail += f" elapsed={format_duration(float(data.get('elapsed_ms') or 0) / 1000.0)}"
     elif etype == "subagent_start":
         detail = f"{data.get('role') or 'subagent'} -> {data.get('provider') or '?'}/{data.get('model') or '?'}"
     elif etype == "subagent_finish":
@@ -431,7 +432,7 @@ def format_event_human(ev: dict[str, Any]) -> str | None:
         if data.get("provider"):
             detail += f" ({data.get('provider')}/{data.get('model') or '?'})"
         if data.get("elapsed_ms") is not None:
-            detail += f" {format_duration(float(data.get('elapsed_ms')) / 1000.0)}"
+            detail += f" {format_duration(float(data.get('elapsed_ms') or 0) / 1000.0)}"
         if data.get("error"):
             detail += f" error={preview(data.get('error'), 160)}"
     elif etype == "tui_session":
@@ -444,7 +445,8 @@ def format_event_human(ev: dict[str, Any]) -> str | None:
             f"status={data.get('status') if data.get('status') is not None else '-'} "
             f"{format_duration(float(data.get('elapsed_ms') or 0) / 1000.0)}"
         )
-        call_usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        raw_usage = data.get("usage")
+        call_usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
         if call_usage.get("total_tokens") is not None:
             detail += f" tokens={call_usage.get('total_tokens')}"
         if data.get("ok") is False:
@@ -608,7 +610,8 @@ def format_instance_status(data: dict[str, Any]) -> str:
 
 
 def _format_web_status(info: dict[str, Any]) -> str:
-    web = info.get("web") if isinstance(info.get("web"), dict) else {}
+    raw_web = info.get("web")
+    web: dict[str, Any] = raw_web if isinstance(raw_web, dict) else {}
     if web.get("running"):
         return f"web:     {web.get('url') or ''}".rstrip()
     error = web.get("error")
@@ -2032,7 +2035,7 @@ def build_parser() -> Parser:
         f"  {CLI_NAME} result run_abcd1234 --json\n\n"
         f"Run '{CLI_NAME} guide --json' for a compact guide made for AI agents."
     )
-    json_parent = argparse.ArgumentParser(add_help=False)
+    json_parent: Any = argparse.ArgumentParser(add_help=False)
     json_parent.add_argument(
         "--json",
         action="store_true",

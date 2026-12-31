@@ -61,19 +61,19 @@ def auth_status_item(
             "key_url": None,
             "notes": meta.get("notes") or "",
         }
-    meta = agent_credential(provider_id)
-    if meta is None:
+    agent_meta = agent_credential(provider_id)
+    if agent_meta is None:
         raise ValueError(f"Unknown provider '{provider_id}'.")
     stored = keychain.get_keychain_key(provider_id)
     source: str | None = keychain.stored_source() if stored else None
     if not stored:
-        env_key, _var = keychain.env_key(meta.get("api_key_env") or [])
+        env_key, _var = keychain.env_key(agent_meta.get("api_key_env") or [])
         if env_key:
             source = "environment"
     configured = bool(stored or source == "environment")
     return {
         "provider": provider_id,
-        "label": meta["label"],
+        "label": agent_meta["label"],
         "kind": "agent",
         "configured": configured,
         "source": source,
@@ -82,8 +82,8 @@ def auth_status_item(
             [{"name": "default", "source": source, "env_var": None}] if configured else []
         ),
         "keyless": False,
-        "env_vars": list(meta.get("api_key_env") or []),
+        "env_vars": list(agent_meta.get("api_key_env") or []),
         "status": "ready" if configured else "needs_key",
-        "key_url": meta.get("key_url"),
-        "notes": meta.get("notes") or "",
+        "key_url": agent_meta.get("key_url"),
+        "notes": agent_meta.get("notes") or "",
     }
