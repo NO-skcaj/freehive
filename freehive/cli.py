@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import keychain
+from . import auth_status, keychain
 from .agents import (
     AGENT_CREDENTIALS,
     AGENT_IDS,
@@ -1793,67 +1793,12 @@ def cmd_auth_set(args: argparse.Namespace, json_mode: bool) -> int:
 
 
 def _auth_status_item(registry: ProviderRegistry, provider_id: str) -> dict[str, Any]:
-    p = registry.get(provider_id)
-    if p is None and is_agentic_provider(provider_id):
-        meta = agentic_provider(provider_id) or {}
-        available = agentic_provider_available(provider_id)
-        return {
-            "provider": provider_id,
-            "label": meta.get("label") or provider_id,
-            "kind": "agentic",
-            "configured": True,
-            "source": None,
-            "key_count": 0,
-            "accounts": [],
-            "keyless": True,
-            "env_vars": [],
-            "status": "ready" if available else "unavailable",
-            "key_url": None,
-            "notes": meta.get("notes") or "",
-        }
-    if p is None:
-        meta = agent_credential(provider_id)
-        assert meta is not None
-        stored = keychain.get_keychain_key(provider_id)
-        source: str | None = keychain.stored_source() if stored else None
-        if not stored:
-            env_key, _var = keychain.env_key(meta.get("api_key_env") or [])
-            if env_key:
-                source = "environment"
-        configured = bool(stored or source == "environment")
-        return {
-            "provider": provider_id,
-            "label": meta["label"],
-            "kind": "agent",
-            "configured": configured,
-            "source": source,
-            "key_count": 1 if configured else 0,
-            "accounts": ([{"name": "default", "source": source, "env_var": None}] if configured else []),
-            "keyless": False,
-            "env_vars": list(meta.get("api_key_env") or []),
-            "status": "ready" if configured else "needs_key",
-            "key_url": meta.get("key_url"),
-        }
-    creds = registry.credentials(provider_id)
-    credential = creds[0] if creds else {"key": None, "source": None, "env_var": None, "name": None, "id": None}
-    source = credential["source"]
-    accounts = [
-        {"name": c["name"], "source": c["source"], "env_var": c["env_var"]}
-        for c in creds
-    ]
-    return {
-        "provider": provider_id,
-        "label": p["label"],
-        "kind": "provider",
-        "configured": bool(p["keyless"] or source is not None),
-        "source": source,
-        "key_count": len(creds),
-        "accounts": accounts,
-        "keyless": bool(p["keyless"]),
-        "env_vars": list(p["api_key_env"]),
-        "status": registry.provider_view(provider_id)["status"],
-        "key_url": p.get("key_url"),
-    }
+    try:
+        return auth_status.auth_status_item(
+            registry, provider_id, agentic_available=agentic_provider_available
+        )
+    except keychain.KeychainError as exc:
+        raise RpcError(str(exc), EXIT_ERROR, "keystore_error") from exc
 
 
 def cmd_auth_status(args: argparse.Namespace, json_mode: bool) -> int:
@@ -1940,6 +1885,8 @@ async def cmd_version(args: argparse.Namespace, json_mode: bool) -> int:
 
 
 def guide_data() -> dict[str, Any]:
+    registry = _local_registry()
+    provider_names = ", ".join(registry.ordered_ids())
     return {
         "name": "FreeHive",
         "cli": CLI_NAME,
@@ -1947,7 +1894,7 @@ def guide_data() -> dict[str, Any]:
         "version": VERSION,
         "purpose": "Aggregate free-tier OpenAI-compatible LLM APIs and expose them as subagents for AI agents.",
         "concepts": {
-            "provider": "A free LLM API endpoint or a keyless agentic provider. Built-ins: kilo, groq, zai, qwen-portal, openrouter, stencil, gemini, cohere, nvidia, cloudflare, sea-lion, typhoon, freeinference, ovhcloud, mixlayer, pollinations, ai-horde, databricks, novai, ollama, freebuff, and freebuff-tui (agentic, installed Freebuff TUI, no key). Custom providers come from the FreeHive config. API keys are managed with fh auth or the web dashboard (fh web).",
+            "provider": f"A free LLM API endpoint or a keyless agentic provider. Configured providers: {provider_names}, and freebuff-tui (agentic, installed Freebuff TUI, no key). Custom providers come from the FreeHive config. API keys are managed with fh auth or the web dashboard (fh web).",
             "agentic_provider": "A keyless installed agent exposed as a provider. Freebuff TUI (freebuff-tui) is the built-in agentic provider: it uses its own Freebuff login, needs no API key, and runs through fh run, fh send or fh delegate with --provider freebuff-tui or --agent freebuff-tui.",
             "target": "One provider plus model. Use it directly or as a subagent.",
             "delegate": "One-shot blocking subagent call. Returns the answer directly. No workspace tools.",

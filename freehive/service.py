@@ -29,7 +29,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from . import keychain, orchestrate, plandoc, plans, review_restart, reviews, verify, tmux as tmux_backend
+from . import auth_status, keychain, orchestrate, plandoc, plans, review_restart, reviews, verify, tmux as tmux_backend
 from .agents import (
     AGENT_CREDENTIALS,
     AGENT_IDS,
@@ -1813,75 +1813,23 @@ class Service:
     # -- RPC: credentials / API keys ---------------------------------------
 
     def _auth_status_item(self, provider_id: str) -> dict[str, Any]:
-        p = self.registry.get(provider_id)
-        if p is not None:
-            view = self.registry.provider_view(
+        try:
+            return auth_status.auth_status_item(
+                self.registry,
                 provider_id,
-                self.provider_health.get(provider_id),
-                self.account_health,
+                health=self.provider_health.get(provider_id),
+                account_health=self.account_health,
+                agentic_available=self._agentic_available,
             )
-            return {
-                "provider": provider_id,
-                "label": p["label"],
-                "kind": "provider",
-                "configured": bool(view["configured"]),
-                "source": view["credential_source"],
-                "key_count": int(view.get("key_count") or 0),
-                "accounts": list(view.get("accounts") or []),
-                "keyless": bool(p["keyless"]),
-                "env_vars": list(p["api_key_env"]),
-                "status": view["status"],
-                "key_url": p.get("key_url"),
-                "notes": p.get("notes") or "",
-            }
-        if is_agentic_provider(provider_id):
-            view = self._agentic_provider_view(provider_id)
-            return {
-                "provider": provider_id,
-                "label": view["label"],
-                "kind": "agentic",
-                "configured": True,
-                "source": None,
-                "key_count": 0,
-                "accounts": [],
-                "keyless": True,
-                "env_vars": [],
-                "status": view["status"],
-                "key_url": None,
-                "notes": view["notes"],
-            }
-        meta = agent_credential(provider_id)
-        if meta is None:
+        except ValueError as exc:
             raise RpcError(
-                f"Unknown provider '{provider_id}'.",
+                str(exc),
                 EXIT_USAGE,
                 "unknown_provider",
                 {"available": self.registry.ordered_ids() + list(AGENTIC_PROVIDERS) + list(AGENT_CREDENTIALS)},
-            )
-        try:
-            stored = keychain.get_keychain_key(provider_id)
+            ) from exc
         except keychain.KeychainError as exc:
             raise RpcError(str(exc), EXIT_ERROR, "keystore_error") from exc
-        source: str | None = keychain.stored_source() if stored else None
-        if not stored:
-            env_key, _var = keychain.env_key(meta.get("api_key_env") or [])
-            if env_key:
-                source = "environment"
-        configured = bool(stored or source == "environment")
-        return {
-            "provider": provider_id,
-            "label": meta["label"],
-            "kind": "agent",
-            "configured": configured,
-            "source": source,
-            "key_count": 1 if configured else 0,
-            "accounts": ([{"name": "default", "source": source, "env_var": None}] if configured else []),
-            "keyless": False,
-            "env_vars": list(meta.get("api_key_env") or []),
-            "status": "ready" if configured else "needs_key",
-            "key_url": meta.get("key_url"),
-            "notes": meta.get("notes") or "",
-        }
 
     def _validate_auth_target(self, provider: str) -> None:
         if (
