@@ -10,6 +10,7 @@ create and control its own sessions.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shlex
@@ -196,9 +197,14 @@ def create_session(
         args.append(shlex.join([str(part) for part in argv]))
     _run(args)
     target = _target(name)
-    _run(["set-option", "-t", target, "status", "off"])
-    _run(["set-window-option", "-t", target, "remain-on-exit", "on"])
-    _run(["set-window-option", "-t", target, "window-size", "manual"])
+    try:
+        _run(["set-option", "-t", target, "status", "off"])
+        _run(["set-window-option", "-t", target, "remain-on-exit", "on"])
+        _run(["set-window-option", "-t", target, "window-size", "manual"])
+    except Exception:
+        with contextlib.suppress(Exception):
+            kill_session(name)
+        raise
 
 
 def kill_session(name: str) -> None:

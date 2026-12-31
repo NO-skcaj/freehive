@@ -24,6 +24,7 @@ import os
 import shutil
 import signal
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -470,7 +471,7 @@ class CliAgentTask:
         used_model = self.model or self.agent
         omp_session_id: str | None = None
         plain_chunks: list[str] = []
-        stderr_chunks: list[str] = []
+        stderr_lines: deque[str] = deque(maxlen=40)
 
         async def handle_omp_line(line: str) -> None:
             nonlocal final_text, last_error, usage, used_provider, used_model, omp_session_id
@@ -615,9 +616,14 @@ class CliAgentTask:
 
         async def read_stderr() -> None:
             assert proc.stderr is not None
-            data = await proc.stderr.read()
-            if data:
-                stderr_chunks.append(data.decode("utf-8", "replace"))
+            while True:
+                try:
+                    line = await proc.stderr.readline()
+                except (ValueError, asyncio.LimitOverrunError):
+                    break
+                if not line:
+                    break
+                stderr_lines.append(line.decode("utf-8", "replace").rstrip())
 
         out_task = asyncio.create_task(read_stdout())
         err_task = asyncio.create_task(read_stderr())
@@ -643,10 +649,14 @@ class CliAgentTask:
                     await task
         returncode: int | None = proc.returncode
         if returncode is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             with contextlib.suppress(Exception):
                 returncode = await asyncio.wait_for(proc.wait(), timeout=2.0)
+            if returncode is None:
+                returncode = proc.returncode
         elapsed_ms = int((time.time() - started) * 1000)
-        stderr_text = "".join(stderr_chunks).strip()
+        stderr_text = "\n".join(stderr_lines).strip()
         answer = final_text.strip() if self.agent == "omp" else "".join(plain_chunks).strip()
         if self.agent == "omp" and not answer and plain_chunks:
             answer = "\n".join(plain_chunks).strip()

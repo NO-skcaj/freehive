@@ -884,6 +884,8 @@ class TuiSession:
         self.close_requested = False
         self.screen = TerminalScreen(rows, cols)
         self.lock = threading.RLock()
+        self._close_lock = threading.Lock()
+        self.state = "starting"
         self.created_at = float(created_at) if created_at is not None else time.time()
         self.updated_at = self.created_at
         self.last_output_at: float | None = None
@@ -944,6 +946,7 @@ class TuiSession:
         self.pid = pid
         self.fd = fd
         self.alive = True
+        self.state = "running"
         with contextlib.suppress(OSError):
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
         self._reader = threading.Thread(target=self._read_loop, name=f"fh-tui-{self.id}", daemon=True)
@@ -966,6 +969,7 @@ class TuiSession:
             self._error = f"could not create tmux session: {exc}"
             raise RuntimeError(self._error) from exc
         self.alive = True
+        self.state = "running"
         try:
             pid = tmux_backend.pane_info(self.tmux_name).get("pid")
             self.pid = int(pid) if isinstance(pid, int) else None
@@ -1018,10 +1022,7 @@ class TuiSession:
                 signal_value = info.get("signal")
                 if code is None and isinstance(signal_value, int) and signal_value:
                     code = -signal_value
-                with self.lock:
-                    self.alive = False
-                    self.exit_code = code
-                    self.updated_at = time.time()
+                self._mark_exited(code)
                 self._fire_exit(code)
                 break
             self._monitor_stop.wait(0.15)
@@ -1032,6 +1033,17 @@ class TuiSession:
         monitor = self._monitor_thread
         if monitor is not None and monitor.is_alive() and threading.current_thread() is not monitor:
             monitor.join(timeout=0.8)
+
+    def _mark_exited(self, code: int | None) -> None:
+        with self._close_lock:
+            if self.state == "exited":
+                return
+            self.state = "closing"
+            with self.lock:
+                self.alive = False
+                self.exit_code = code
+                self.updated_at = time.time()
+            self.state = "exited"
 
     def _fire_exit(self, code: int | None) -> None:
         with self.lock:
@@ -1093,13 +1105,12 @@ class TuiSession:
                 except (ChildProcessError, OSError):
                     code = self.exit_code
             with self.lock:
-                self.alive = False
-                self.exit_code = code
+                self.fd = None
                 self.updated_at = time.time()
             if fd is not None:
                 with contextlib.suppress(OSError, ValueError):
                     os.close(fd)
-            self.fd = None
+            self._mark_exited(code)
             self._fire_exit(code)
 
     @property
@@ -1202,26 +1213,47 @@ class TuiSession:
     def close(self, grace: float = 0.8) -> None:
         self.close_requested = True
         if self.backend == "tmux":
-            name = self.tmux_name
+            with self._close_lock:
+                if self.state in ("closing", "exited"):
+                    return
+                self.state = "closing"
+                name = self.tmux_name
             if name:
                 with contextlib.suppress(Exception):
                     self._capture_tmux(force=True)
-            self._monitor_stop.set()
-            if name:
-                with contextlib.suppress(Exception):
+                try:
                     tmux_backend.kill_session(name)
+                except Exception as exc:
+                    with self._close_lock:
+                        if self.state == "closing":
+                            self.state = "running" if self.alive else "exited"
+                    self._error = f"could not kill tmux session: {exc}"
+                    if self.log is not None:
+                        with contextlib.suppress(Exception):
+                            self.log.warning("could not kill tmux session %s: %s", name, exc)
+                    return
+            self._monitor_stop.set()
             with self.lock:
-                self.alive = False
-                self.exit_code = None
-                self.updated_at = time.time()
                 self._exit_notified = True
+            self._mark_exited(None)
             monitor = self._monitor_thread
             if monitor is not None and monitor.is_alive() and threading.current_thread() is not monitor:
                 monitor.join(timeout=0.8)
             return
-        pid = self.pid
-        fd = self.fd
-        was_alive = self.alive
+        with self._close_lock:
+            already_closing = self.state in ("closing", "exited")
+            if not already_closing:
+                self.state = "closing"
+                pid = self.pid
+                was_alive = self.alive
+            else:
+                pid = None
+                was_alive = False
+        reader = self._reader
+        if already_closing:
+            if reader is not None and reader.is_alive() and threading.current_thread() is not reader:
+                reader.join(timeout=min(grace, 0.8))
+            return
         if pid is not None and was_alive:
             for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 0.4)):
                 if not self.alive:
@@ -1234,13 +1266,10 @@ class TuiSession:
                 deadline = time.time() + wait
                 while self.alive and time.time() < deadline:
                     time.sleep(0.02)
-        if fd is not None and not self.alive:
-            with contextlib.suppress(OSError, ValueError):
-                os.close(fd)
-            self.fd = None
-        reader = self._reader
         if reader is not None and reader.is_alive() and threading.current_thread() is not reader:
             reader.join(timeout=0.8)
+        if not self.alive or reader is None or not reader.is_alive():
+            self._mark_exited(self.exit_code)
 
     # -- views -------------------------------------------------------------
 
@@ -1400,10 +1429,10 @@ class TuiManager:
         try:
             raw = json.loads(self.state_path.read_text(encoding="utf-8"))
         except Exception:
-            return
+            raw = None
         entries = raw.get("sessions") if isinstance(raw, dict) else None
         if not isinstance(entries, list):
-            return
+            entries = []
         try:
             live = tmux_backend.list_sessions()
         except Exception:
@@ -1464,11 +1493,12 @@ class TuiManager:
             session.revision = 1
             session.pid = int(info["pid"]) if isinstance(info.get("pid"), int) else None
             if info.get("dead"):
-                session.alive = False
-                session.exit_code = info.get("status") if isinstance(info.get("status"), int) else None
+                code = info.get("status") if isinstance(info.get("status"), int) else None
+                session._mark_exited(code)
                 session._exit_notified = True
             else:
                 session.alive = True
+                session.state = "running"
                 session._monitor_stop.clear()
                 session._monitor_thread = threading.Thread(
                     target=session._tmux_loop,
@@ -1477,6 +1507,11 @@ class TuiManager:
                 )
                 session._monitor_thread.start()
             self.sessions[sid] = session
+        kept_tmux = {sess.tmux_name for sess in self.sessions.values() if sess.tmux_name}
+        for name in list(live):
+            if str(name).startswith("fh_") and str(name) not in kept_tmux:
+                with contextlib.suppress(Exception):
+                    tmux_backend.kill_session(str(name))
         with contextlib.suppress(Exception):
             self._save_state()
 
