@@ -99,15 +99,38 @@ class FakeTui:
         os.replace(meta_tmp, self.meta_path)
 
     def _append_user(self, prompt: str) -> None:
-        self.messages.append(
-            {
+        task = self._task_from_prompt(prompt)
+        if "ATTACH_PROMPT" in task:
+            entry = {
+                "id": self._next_id(),
+                "variant": "user",
+                "content": "",
+                "textAttachments": [
+                    {
+                        "id": f"att-{self.counter}",
+                        "content": prompt,
+                        "preview": prompt[:80],
+                        "charCount": len(prompt),
+                    }
+                ],
+                "timestamp": now_iso(),
+            }
+        elif "OPAQUE_PROMPT" in task:
+            entry = {
+                "id": self._next_id(),
+                "variant": "user",
+                "content": "",
+                "timestamp": now_iso(),
+            }
+        else:
+            entry = {
                 "id": self._next_id(),
                 "variant": "user",
                 "content": prompt,
                 "blocks": [{"type": "text", "textType": "input", "content": prompt}],
                 "timestamp": now_iso(),
             }
-        )
+        self.messages.append(entry)
         self.save_chat()
 
     def _append_assistant(self, blocks: list[dict], *, complete: bool) -> dict:
@@ -183,6 +206,33 @@ class FakeTui:
             self.quit = True
             self.exit_code = 3
             return
+        if "EMPTY_THEN_CONTINUE" in task:
+            self.status = "working..."
+            self.redraw()
+            blocks = [
+                {"type": "text", "textType": "reasoning", "content": "Planning the work."},
+                {
+                    "type": "tool",
+                    "toolCallId": f"tool-{self.counter + 1}",
+                    "toolName": "write_todos",
+                    "input": {"todos": []},
+                    "output": {"ok": True},
+                },
+            ]
+            self._append_assistant(blocks, complete=True)
+            time.sleep(0.05)
+            self._append_user("continue")
+            final_blocks = [
+                {
+                    "type": "text",
+                    "textType": "text",
+                    "content": "Final answer after continue for EMPTY_THEN_CONTINUE.",
+                }
+            ]
+            self._append_assistant(final_blocks, complete=True)
+            self.status = "ready"
+            self.redraw()
+            return
         if "WRITE_FILE" in task:
             rel = "tui-created.txt"
             content = "hello from freebuff tui for " + task.splitlines()[0][:80] + "\n"
@@ -230,6 +280,8 @@ class FakeTui:
                 }
             )
         answer = f"Freebuff TUI reply: {summary}"
+        if "LARGE_ANSWER" in task:
+            answer = "LARGE ANSWER START\n" + ("line of the large answer\n" * 1200) + "LARGE ANSWER END"
         self.status = "working..."
         self.redraw()
         time.sleep(0.05)

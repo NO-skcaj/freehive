@@ -143,6 +143,8 @@ class Env:
         self.config_file.write_text(
             json.dumps(config if config is not None else fake_config()), encoding="utf-8"
         )
+        self.web_port = free_port()
+        self.web_token = "web-test-token"
         base = {
             k: v
             for k, v in os.environ.items()
@@ -163,6 +165,9 @@ class Env:
                 "FH_FREEBUFF_BIN": FAKE_TUI,
                 "FH_OMP_BIN": FAKE_OMP,
                 "FH_FREEBUFF_CONFIG_DIR": str(self.config_dir / "manicode"),
+                "FH_WEB_HOST": "127.0.0.1",
+                "FH_WEB_PORT": str(self.web_port),
+                "FH_WEB_TOKEN": self.web_token,
             }
         )
         base.update({k: str(v) for k, v in overrides.items()})
@@ -171,6 +176,10 @@ class Env:
     @property
     def app_data(self) -> Path:
         return self.data / "freehive"
+
+    @property
+    def web_base(self) -> str:
+        return f"http://127.0.0.1:{self.web_port}"
 
     def env(self, extra: dict[str, object] | None = None) -> dict[str, str]:
         e = dict(self.base_env)
@@ -850,9 +859,7 @@ class E2ETests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertFalse(stopped2["stopping"])
 
-    def test_16_auth_keychain_and_env_fallback(self) -> None:
-        if shutil.which("secret-tool") is None:
-            self.skipTest("secret-tool is not installed")
+    def test_16_auth_keystore_and_env_fallback(self) -> None:
         self.env.run("auth", "remove", "--provider", "groq")
         rc, st, out, err = self.env.run_json("auth", "status", "--provider", "groq")
         self.assertEqual(rc, 0, out + err)
@@ -865,20 +872,17 @@ class E2ETests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(
             json.loads(proc.stdout),
-            {"provider": "groq", "stored": True, "source": "keychain"},
+            {"provider": "groq", "stored": True, "source": "keystore"},
         )
+        store = self.env.app_data / "keystore.json"
+        self.assertTrue(store.is_file())
+        self.assertEqual(store.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(store.read_text(encoding="utf-8")), {"groq": "gsk-test-key-123"})
+        self.assertNotIn("gsk-test-key-123", proc.stdout + proc.stderr)
 
-        look = subprocess.run(
-            ["secret-tool", "lookup", "service", "freehive", "username", "provider-groq"],
-            capture_output=True,
-            text=True,
-            env=self.env.env(),
-            timeout=10,
-        )
-        self.assertEqual(look.stdout.strip(), "gsk-test-key-123")
         rc, st, _, _ = self.env.run_json("auth", "status", "--provider", "groq")
         self.assertTrue(st["providers"][0]["configured"])
-        self.assertEqual(st["providers"][0]["source"], "keychain")
+        self.assertEqual(st["providers"][0]["source"], "keystore")
 
         rc, removed, _, _ = self.env.run_json("auth", "remove", "--provider", "groq")
         self.assertEqual(rc, 0)
@@ -899,7 +903,7 @@ class E2ETests(unittest.TestCase):
     # -- providers, models, subagent discovery ----------------------------
 
     def test_17_providers_list_models_and_probe(self) -> None:
-        mock = MockProvider("p1", models=["m1", "m2"])
+        mock = MockProvider("p1", models=["m1", "m2", "paid-model"])
         self.addCleanup(mock.close)
         cfg = mock_config(
             {
@@ -946,6 +950,9 @@ class E2ETests(unittest.TestCase):
         self.assertEqual(rc, 0, out + err)
         self.assertTrue(test["ok"])
         self.assertEqual(test["results"][0]["model_count"], 2)
+        self.assertEqual(test["results"][0]["models"], ["m1", "m2"])
+        self.assertEqual(test["results"][0]["accounts"][0]["models"], ["m1", "m2"])
+        self.assertNotIn("paid-model", test["results"][0]["models"])
         self.assertEqual(mock.get_requests[-1]["path"], "/v1/models")
         self.assertIsNone(mock.get_requests[-1]["auth"])
 
@@ -1630,21 +1637,8 @@ class E2ETests(unittest.TestCase):
         self.make_instance("webrun")
         self.env.start()
 
-        port = free_port()
-        token = "web-token-test"
-        web = subprocess.Popen(
-            [FH, "web", "--host", "127.0.0.1", "--port", str(port), "--token", token],
-            env=self.env.env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        self.addCleanup(stop_process, web)
-        base = f"http://127.0.0.1:{port}"
-        ready_line = ""
-        if select.select([web.stdout], [], [], 8.0)[0]:
-            ready_line = web.stdout.readline().strip()
-        self.assertIn(f"{base}/?token={token}", ready_line, ready_line + web.stderr.read() if web.poll() is not None else ready_line)
+        base = self.env.web_base
+        token = self.env.web_token
         poll(lambda: _health_ok(base), timeout=8.0)
 
         # Static dashboard and public health endpoint.
@@ -1654,13 +1648,16 @@ class E2ETests(unittest.TestCase):
         self.assertIn("FreeHive", html)
         self.assertIn("Freebuff TUI", html)
         self.assertIn("New run", html)
+        self.assertIn("notif-panel", html)
+        self.assertIn("requestBrowserNotificationPermission", html)
+        self.assertIn("/api/notifications", html)
         self.assertNotIn(token, html)
         code, health = http_json("GET", base + "/api/health")
         self.assertEqual(code, 200, health)
         self.assertTrue(health["ok"])
 
         # Token protection: missing or wrong token is rejected.
-        for path in ("/api/overview", "/api/tui", "/api/sessions", "/api/service"):
+        for path in ("/api/overview", "/api/tui", "/api/sessions", "/api/service", "/api/notifications"):
             code, data = http_json("GET", base + path)
             self.assertEqual(code, 401, (path, data))
             code, data = http_json("GET", base + path, token="wrong-token")
@@ -1767,6 +1764,30 @@ class E2ETests(unittest.TestCase):
         self.assertTrue(done_view["result"]["answer"])
         code, again = http_json("POST", base + f"/api/approvals/{approval_id}/approve", token=token, body={})
         self.assertIn(code, (404, 409), again)
+
+        # Notifications: finished runs and approvals create entries; read/read-all/clear work.
+        code, notif_data = http_json("GET", base + "/api/notifications", token=token)
+        self.assertEqual(code, 200, notif_data)
+        kinds = {(n["kind"], n["ref"]) for n in notif_data["notifications"]}
+        self.assertIn(("run_succeeded", run_id), kinds)
+        self.assertIn(("run_succeeded", run_id2), kinds)
+        self.assertIn(("approval_request", approval_id), kinds)
+        self.assertGreaterEqual(notif_data["unread"], 3)
+        self.assertIn("pending_approvals", notif_data)
+        appr_notif = [n for n in notif_data["notifications"] if n["kind"] == "approval_request"][0]
+        code, read_one = http_json(
+            "POST", base + f"/api/notifications/{appr_notif['id']}/read", token=token, body={}
+        )
+        self.assertEqual(code, 200, read_one)
+        self.assertTrue(read_one["notification"]["read"])
+        self.assertEqual(read_one["unread"], notif_data["unread"] - 1)
+        code, read_all = http_json("POST", base + "/api/notifications/read-all", token=token, body={})
+        self.assertEqual(code, 200, read_all)
+        self.assertEqual(read_all["unread"], 0)
+        code, bad_notif = http_json(
+            "POST", base + "/api/notifications/req_missing/read", token=token, body={}
+        )
+        self.assertEqual(code, 404, bad_notif)
 
         # Schedules: add, list, remove.
         code, sched = http_json(
@@ -1877,6 +1898,52 @@ class E2ETests(unittest.TestCase):
         code, key_bad = http_json("POST", base + f"/api/tui/{tui_id}/input", token=token, body={"keys": ["bogus-key"]})
         self.assertEqual(code, 400, key_bad)
 
+        # An unexpected standalone TUI exit creates a notification; an explicit close does not.
+        code, after_close = http_json("GET", base + "/api/notifications", token=token)
+        self.assertFalse(
+            any(n["kind"] == "tui_exited" and n["ref"] == tui_id for n in after_close["notifications"]),
+            after_close,
+        )
+        code, tui2 = http_json(
+            "POST",
+            base + "/api/tui",
+            token=token,
+            body={"cwd": str(self.env.workspace), "name": "Exit TUI", "rows": 24, "cols": 90},
+        )
+        self.assertEqual(code, 200, tui2)
+        tui2_id = tui2["id"]
+        code, _ = http_json(
+            "POST",
+            base + f"/api/tui/{tui2_id}/input",
+            token=token,
+            body={"text": "/exit", "enter": True},
+        )
+        self.assertEqual(code, 200)
+        poll(lambda: not http_json("GET", base + f"/api/tui/{tui2_id}", token=token)[1]["alive"], timeout=8.0)
+
+        def tui_exit_notification():
+            code, data = http_json("GET", base + "/api/notifications", token=token)
+            if code != 200:
+                return None
+            for item in data.get("notifications") or []:
+                if item["kind"] == "tui_exited" and item["ref"] == tui2_id:
+                    return item
+            return None
+
+        exit_notif = poll(tui_exit_notification, timeout=8.0)
+        self.assertEqual(exit_notif["level"], "info")
+        self.assertIn("Exit TUI", exit_notif["title"])
+
+        # Clear notification history.
+        code, cleared_notifs = http_json("DELETE", base + "/api/notifications", token=token)
+        self.assertEqual(code, 200, cleared_notifs)
+        self.assertGreaterEqual(cleared_notifs["removed"], 3)
+        code, notif_empty = http_json("GET", base + "/api/notifications", token=token)
+        self.assertEqual(code, 200, notif_empty)
+        self.assertEqual(notif_empty["notifications"], [])
+        self.assertEqual(notif_empty["unread"], 0)
+        self.assertEqual(notif_empty["total"], 0)
+
         # Unknown route, bad JSON, wrong method.
         code, nope = http_json("GET", base + "/api/nope", token=token)
         self.assertEqual(code, 404, nope)
@@ -1885,8 +1952,7 @@ class E2ETests(unittest.TestCase):
         code, wrong_method = http_json("PUT", base + "/api/runs", token=token, body={})
         self.assertEqual(code, 405, wrong_method)
 
-        # The web process stays healthy after the requests.
-        self.assertIsNone(web.poll())
+        # The web dashboard stays healthy after the requests.
         code, health2 = http_json("GET", base + "/api/health")
         self.assertEqual(code, 200)
 
@@ -1898,6 +1964,10 @@ class E2ETests(unittest.TestCase):
                 if message.get("role") == "user":
                     user = str(message.get("content") or "")
                     break
+            if "TASK_TWO" in user:
+                return "TASK_TWO finished"
+            if "TUI_TASK" in user:
+                return "TUI_TASK finished"
             return json.dumps(
                 {
                     "summary": "Fake plan: build a small greeting app.",
@@ -1935,21 +2005,8 @@ class E2ETests(unittest.TestCase):
         existing_dir = docs_path / "existing-docs"
         (existing_dir / "nested").mkdir(parents=True, exist_ok=True)
 
-        port = free_port()
-        token = "web-projects-token"
-        web = subprocess.Popen(
-            [FH, "web", "--host", "127.0.0.1", "--port", str(port), "--token", token],
-            env=self.env.env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        self.addCleanup(stop_process, web)
-        base = f"http://127.0.0.1:{port}"
-        ready_line = ""
-        if select.select([web.stdout], [], [], 8.0)[0]:
-            ready_line = web.stdout.readline().strip()
-        self.assertIn(f"{base}/?token={token}", ready_line, ready_line)
+        base = self.env.web_base
+        token = self.env.web_token
         poll(lambda: _health_ok(base), timeout=8.0)
 
         with urllib.request.urlopen(base + "/", timeout=10) as response:
@@ -1960,6 +2017,9 @@ class E2ETests(unittest.TestCase):
         self.assertIn("renderSettings", html)
         self.assertIn("/api/projects", html)
         self.assertIn("/api/settings", html)
+        self.assertIn("notif-panel", html)
+        self.assertIn("requestBrowserNotificationPermission", html)
+        self.assertIn("/api/notifications", html)
 
         # Project list shows the default orchestrator, projects root and folders.
         docs_dir = os.path.realpath(str(self.env.home / "Documents"))
@@ -2113,19 +2173,33 @@ class E2ETests(unittest.TestCase):
         self.assertEqual(plan["orchestrator"]["id"], "freebuff")
         self.assertEqual(plan["orchestrator"]["provider"], "freebuff")
         self.assertEqual(plan["orchestrator"]["model"], "freebuff/terra")
-        self.assertEqual(len(orch.chat_requests), 1)
+        self.assertEqual(len(orch.chat_requests), 2)
         self.assertEqual(orch.chat_requests[0]["body"]["model"], "freebuff/terra")
         self.assertIn("Build a small greeting app.", json.dumps(orch.chat_requests[0]["body"]))
+        self.assertEqual(
+            sorted(a["name"] for a in project["agents"]), ["reviewer", "worker-1"]
+        )
+        reviewer = next(a for a in project["agents"] if a["name"] == "reviewer")
+        self.assertEqual(reviewer["role"], "reviewer")
         tasks = plan["tasks"]
         self.assertEqual(len(tasks), 2)
         self.assertEqual([t["status"] for t in tasks], ["succeeded", "succeeded"])
-        self.assertEqual([t["agent"] for t in tasks], ["worker-1", "worker-1"])
+        self.assertEqual([t["agent"] for t in tasks], ["worker-1", "reviewer"])
         self.assertEqual(tasks[0]["provider"], "worker")
         self.assertIn("TASK_ONE", tasks[0]["answer"])
         self.assertIn("TASK_TWO", tasks[1]["answer"])
-        self.assertEqual(len(worker.chat_requests), 2)
+        self.assertEqual(len(worker.chat_requests), 1)
+        code, plan_notifs = http_json("GET", base + "/api/notifications", token=token)
+        self.assertEqual(code, 200, plan_notifs)
+        self.assertTrue(
+            any(
+                n["kind"] == "project_plan_finished" and n["ref"] == "plan-demo"
+                for n in plan_notifs["notifications"]
+            ),
+            plan_notifs,
+        )
         self.assertIn("TASK_ONE", json.dumps(worker.chat_requests[0]["body"]))
-        self.assertIn("TASK_TWO", json.dumps(worker.chat_requests[1]["body"]))
+        self.assertIn("TASK_TWO", json.dumps(orch.chat_requests[1]["body"]))
 
         # FreeBuff TUI as an explicit orchestrator also plans and delegates.
         code, tui_project = http_json(
@@ -2166,8 +2240,10 @@ class E2ETests(unittest.TestCase):
         self.assertEqual(plan2["orchestrator"]["provider"], "freebuff-tui")
         self.assertEqual(len(plan2["tasks"]), 1)
         self.assertEqual(plan2["tasks"][0]["status"], "succeeded")
+        self.assertEqual(plan2["tasks"][0]["agent"], "coder")
+        self.assertIn("coder", [a["name"] for a in tui_done["agents"]])
         self.assertIn("TUI_TASK", plan2["tasks"][0]["answer"])
-        self.assertEqual(len(worker.chat_requests), 3)
+        self.assertEqual(len(worker.chat_requests), 1)
 
         # Update orchestrator settings.
         code, updated = http_json(
@@ -2217,7 +2293,7 @@ class E2ETests(unittest.TestCase):
             "DELETE", base + "/api/projects/plan-demo/agents/worker-1", token=token
         )
         self.assertEqual(code, 200, removed_agent)
-        self.assertEqual(removed_agent["agents"], [])
+        self.assertEqual([a["name"] for a in removed_agent["agents"]], ["reviewer"])
         code, removed = http_json("DELETE", base + "/api/projects/plan-demo", token=token)
         self.assertEqual(code, 200, removed)
         self.assertEqual(removed["removed"], "plan-demo")
@@ -2328,7 +2404,8 @@ class E2ETests(unittest.TestCase):
         self.assertEqual(code, 200)
         code, _ = http_json("DELETE", base + "/api/projects/new-root-demo", token=token)
         self.assertEqual(code, 200)
-        self.assertIsNone(web.poll())
+        code, health = http_json("GET", base + "/api/health")
+        self.assertEqual(code, 200)
 
     def test_29_freebuff_tui_agent_runs_and_delegate(self) -> None:
         self.env.start()
@@ -2362,6 +2439,56 @@ class E2ETests(unittest.TestCase):
         self.assertEqual(rc, 2, out + err)
         rc, bad, out, err = self.env.run_json("run", "tui-agent", "hello", "--model", "some-model")
         self.assertEqual(rc, 2, out + err)
+
+        # Freebuff TUI is exposed as a keyless agentic provider.
+        rc, plist, out, err = self.env.run_json("providers", "list")
+        self.assertEqual(rc, 0, out + err)
+        tui_provider = [p for p in plist["providers"] if p["id"] == "freebuff-tui"][0]
+        self.assertEqual(tui_provider["kind"], "agentic")
+        self.assertTrue(tui_provider["keyless"])
+        self.assertTrue(tui_provider["ready"])
+        self.assertEqual(tui_provider["status"], "ready")
+        self.assertEqual(tui_provider["default_model"], "freebuff-tui")
+        self.assertIn("freebuff-tui", plist["order"])
+        rc, auth_tui, out, err = self.env.run_json("auth", "status", "--provider", "freebuff-tui")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(auth_tui["providers"][0]["kind"], "agentic")
+        self.assertTrue(auth_tui["providers"][0]["keyless"])
+        self.assertTrue(auth_tui["providers"][0]["configured"])
+        rc, bad_set, out, err = self.env.run_json("auth", "set", "--provider", "freebuff-tui", input="x\n")
+        self.assertEqual(rc, 2, out + err)
+        rc, test_tui, out, err = self.env.run_json("providers", "test", "freebuff-tui")
+        self.assertEqual(rc, 0, out + err)
+        self.assertTrue(test_tui["ok"])
+        rc, tui_models, out, err = self.env.run_json("models", "--provider", "freebuff-tui")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual([m["id"] for m in tui_models["models"]], ["freebuff-tui"])
+
+        # The agentic provider works on a normal freehive instance via --provider.
+        rc, base_inst, out, err = self.env.run_json(
+            "instance", "create", "provider-tui", "--dir", str(workspace)
+        )
+        self.assertEqual(rc, 0, out + err)
+        rc, via_provider, out, err = self.env.run_json(
+            "run", "provider-tui", "hello via agentic provider", "--provider", "freebuff-tui"
+        )
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(via_provider["provider"], "freebuff-tui")
+        self.assertEqual(via_provider["model"], "freebuff-tui")
+        rc, via_wait = self.wait_run(via_provider["run_id"], timeout=25.0)
+        self.assertEqual(rc, 0, via_wait)
+        rc, via_res, out, err = self.env.run_json("result", via_provider["run_id"])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("Freebuff TUI reply: hello via agentic provider", via_res["answer"])
+        rc, via_sent, out, err = self.env.run_json(
+            "send", via_provider["session_id"], "second via agentic provider"
+        )
+        self.assertEqual(rc, 0, out + err)
+        rc, via_wait2 = self.wait_run(via_sent["run_id"], timeout=25.0)
+        self.assertEqual(rc, 0, via_wait2)
+        rc, via_res2, out, err = self.env.run_json("result", via_sent["run_id"])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("Freebuff TUI reply: second via agentic provider", via_res2["answer"])
 
         # Coding run: the fake TUI writes a file through a tool block.
         rc, data, out, err = self.env.run_json("run", "tui-agent", "WRITE_FILE please create the file")
@@ -2539,6 +2666,8 @@ class E2ETests(unittest.TestCase):
         self.assertEqual(by_id["zai"]["key_url"], "https://z.ai/manage-apikey/apikey-list")
         self.assertEqual(by_id["commandcode"]["base_url"], "https://api.commandcode.ai/provider/v1")
         self.assertIn("CommandCode-Session-Id", by_id["commandcode"]["notes"])
+        self.assertEqual(by_id["commandcode"]["models"], [])
+        self.assertIsNone(by_id["commandcode"]["default_model"])
         self.assertEqual(by_id["qwen-portal"]["base_url"], "https://portal.qwen.ai/v1")
         self.assertEqual(by_id["qwencloud"]["base_url"], "https://maas.qwencloudapi.com/compatible-mode/v1")
         self.assertEqual(by_id["stencil"]["base_url"], "https://cloud.stencil.so/v1")
@@ -2657,21 +2786,8 @@ class E2ETests(unittest.TestCase):
         self.assertIn("AMP reply", ares["answer"])
 
         # Web dashboard, auth API and full API key management.
-        port = free_port()
-        token = "web-agent-token"
-        web = subprocess.Popen(
-            [FH, "web", "--host", "127.0.0.1", "--port", str(port), "--token", token],
-            env=self.env.env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        self.addCleanup(stop_process, web)
-        base = f"http://127.0.0.1:{port}"
-        ready_line = ""
-        if select.select([web.stdout], [], [], 8.0)[0]:
-            ready_line = web.stdout.readline().strip()
-        self.assertIn(f"{base}/?token={token}", ready_line, ready_line)
+        base = self.env.web_base
+        token = self.env.web_token
         poll(lambda: _health_ok(base), timeout=8.0)
         with urllib.request.urlopen(base + "/", timeout=10) as response:
             html = response.read().decode("utf-8")
@@ -3081,6 +3197,1518 @@ class E2ETests(unittest.TestCase):
         self.assertIn("--token", proc.stdout)
         proc = self.env.run("tui", "list")
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_34_plan_files_parallel_scopes_and_dependencies(self) -> None:
+        timing: dict[str, tuple[float, float]] = {}
+        orch_requests: list[str] = []
+        active_lock = threading.Lock()
+        active_now = 0
+        max_active = 0
+        markers = (
+            "PAR_A",
+            "PAR_B",
+            "SER_C",
+            "DEP_D",
+            "READ_E",
+            "PAR_F1",
+            "PAR_F2",
+            "PAR_F3",
+            "PAR_F4",
+            "PAR_F5",
+            "PAR_F6",
+        )
+
+        def task_marker(user: str) -> str | None:
+            for marker in markers:
+                if marker in user:
+                    return marker
+            return None
+
+        def finish_marker(marker: str) -> str:
+            nonlocal active_now, max_active
+            with active_lock:
+                active_now += 1
+                max_active = max(max_active, active_now)
+            started = time.time()
+            try:
+                time.sleep(0.3)
+                timing[marker] = (started, time.time())
+                return marker + " finished"
+            finally:
+                with active_lock:
+                    active_now -= 1
+
+        def orch_reply(body: dict) -> str:
+            messages = body.get("messages") or []
+            user = ""
+            for message in reversed(messages):
+                if message.get("role") == "user":
+                    user = str(message.get("content") or "")
+                    break
+            orch_requests.append(user)
+            marker = task_marker(user)
+            if marker:
+                return finish_marker(marker)
+            if "CYCLE_PLAN" in user:
+                return json.dumps(
+                    {
+                        "summary": "Cycle plan",
+                        "tasks": [
+                            {
+                                "title": "Cycle 1",
+                                "prompt": "CYCLE_ONE",
+                                "role": "coder",
+                                "fileMode": "write",
+                                "files": ["src/c1.py"],
+                                "dependsOn": [2],
+                            },
+                            {
+                                "title": "Cycle 2",
+                                "prompt": "CYCLE_TWO",
+                                "role": "coder",
+                                "fileMode": "write",
+                                "files": ["src/c2.py"],
+                                "dependsOn": [1],
+                            },
+                        ],
+                    }
+                )
+            return json.dumps(
+                {
+                    "summary": "Parallel plan: test scopes and dependencies.",
+                    "tasks": [
+                        {
+                            "title": "Write A",
+                            "prompt": "PAR_A",
+                            "role": "coder",
+                            "fileMode": "write",
+                            "files": ["src/a.py"],
+                        },
+                        {
+                            "title": "Write B",
+                            "prompt": "PAR_B",
+                            "role": "coder",
+                            "fileMode": "write",
+                            "files": ["src/b.py"],
+                        },
+                        {
+                            "title": "Write C (overlaps A)",
+                            "prompt": "SER_C",
+                            "role": "coder",
+                            "fileMode": "write",
+                            "files": ["src/a.py"],
+                        },
+                        {
+                            "title": "Write D (after A)",
+                            "prompt": "DEP_D",
+                            "role": "coder",
+                            "fileMode": "write",
+                            "files": ["docs/d.md"],
+                            "dependsOn": [1],
+                        },
+                        {
+                            "title": "Read E",
+                            "prompt": "READ_E",
+                            "role": "reviewer",
+                            "fileMode": "read",
+                            "files": ["src/a.py"],
+                        },
+                        *[
+                            {
+                                "title": f"Read F{number}",
+                                "prompt": f"PAR_F{number}",
+                                "role": "coder",
+                                "fileMode": "read",
+                                "files": ["src/a.py"],
+                            }
+                            for number in range(1, 7)
+                        ],
+                    ],
+                }
+            )
+
+        def worker_reply(body: dict) -> str:
+            messages = body.get("messages") or []
+            user = ""
+            for message in reversed(messages):
+                if message.get("role") == "user":
+                    user = str(message.get("content") or "")
+                    break
+            marker = task_marker(user) or "OTHER"
+            return finish_marker(marker)
+
+        orch = MockProvider(
+            "freebuff-mock",
+            models=["freebuff/terra", "freebuff/mini"],
+            responder=orch_reply,
+        )
+        worker = MockProvider("worker", models=["worker/model"], responder=worker_reply)
+        self.addCleanup(orch.close)
+        self.addCleanup(worker.close)
+        freebuff_def = provider_def(
+            orch,
+            models=("freebuff/terra", "freebuff/mini"),
+            default="freebuff/mini",
+        )
+        freebuff_def["enabled"] = True
+        freebuff_def["flavor"] = "openai"
+        freebuff_def["rates"] = {"freebuff/terra": "40x", "freebuff/mini": "2x"}
+        cfg = mock_config(
+            {"freebuff": freebuff_def, "worker": provider_def(worker, models=("worker/model",))},
+            order=["freebuff", "worker"],
+            delegate_concurrency=3,
+        )
+        self.use_mock_env(cfg)
+        self.env.start()
+        base = self.env.web_base
+        token = self.env.web_token
+        poll(lambda: _health_ok(base), timeout=8.0)
+
+        with urllib.request.urlopen(base + "/", timeout=10) as response:
+            html = response.read().decode("utf-8")
+        self.assertIn("pj-plan-file", html)
+        self.assertIn("/plans", html)
+
+        code, created = http_json(
+            "POST", base + "/api/projects", token=token, body={"name": "plan-files-demo"}
+        )
+        self.assertEqual(code, 200, created)
+        project_dir = Path(created["directory"])
+        plans_dir = project_dir / "plans"
+        plans_dir.mkdir(parents=True, exist_ok=True)
+        (plans_dir / "orchestrator.md").write_text(
+            "# Orchestrator plan\n\nPLAN_FILE_MARKER\n\n- [x] Done step\n- [ ] Step one\n- [ ] Step two\n",
+            encoding="utf-8",
+        )
+        (project_dir / "PLAN.md").write_text("# Main Plan\n\n- [ ] Only step\n", encoding="utf-8")
+        (project_dir / "notes.md").write_text("# Notes\n", encoding="utf-8")
+        code, added = http_json(
+            "POST",
+            base + "/api/projects/plan-files-demo/agents",
+            token=token,
+            body={"name": "worker-1", "agent": "freehive", "role": "coder", "provider": "worker"},
+        )
+        self.assertEqual(code, 200, added)
+
+        code, listed = http_json("GET", base + "/api/projects/plan-files-demo/plans", token=token)
+        self.assertEqual(code, 200, listed)
+        found = {item["path"]: item for item in listed["plans"]}
+        self.assertIn("plans/orchestrator.md", found)
+        self.assertIn("PLAN.md", found)
+        self.assertNotIn("notes.md", found)
+        self.assertEqual(found["plans/orchestrator.md"]["title"], "Orchestrator plan")
+        self.assertEqual(found["plans/orchestrator.md"]["steps"], 3)
+        self.assertEqual(found["plans/orchestrator.md"]["done"], 1)
+        self.assertEqual(found["PLAN.md"]["steps"], 1)
+        code, missing = http_json(
+            "GET", base + "/api/projects/no-such-project/plans", token=token
+        )
+        self.assertEqual(code, 404, missing)
+
+        code, bad_plan = http_json(
+            "POST",
+            base + "/api/projects/plan-files-demo/plan",
+            token=token,
+            body={"plan_path": "../config.json"},
+        )
+        self.assertEqual(code, 400, bad_plan)
+
+        code, started = http_json(
+            "POST",
+            base + "/api/projects/plan-files-demo/plan",
+            token=token,
+            body={"plan_path": "plans/orchestrator.md"},
+        )
+        self.assertEqual(code, 200, started)
+
+        def plan_done():
+            code, data = http_json("GET", base + "/api/projects/plan-files-demo", token=token)
+            if code != 200:
+                return None
+            plan = data["project"]["plan"]
+            if plan and plan.get("status") in ("succeeded", "failed"):
+                return data["project"]
+            return None
+
+        project = poll(plan_done, timeout=25.0)
+        plan = project["plan"]
+        self.assertEqual(plan["status"], "succeeded", plan)
+        self.assertEqual(plan["plan_path"], "plans/orchestrator.md")
+        self.assertEqual(plan["plan_file"]["steps"], 3)
+        self.assertEqual(plan["plan_file"]["done"], 1)
+        self.assertIsNone(plan["max_parallel"])
+        self.assertIn("PLAN_FILE_MARKER", orch_requests[0])
+        self.assertIn("plans/orchestrator.md", orch_requests[0])
+        agents = {a["name"]: a for a in project["agents"]}
+        self.assertIn("worker-1", agents)
+        self.assertIn("reviewer", agents)
+        self.assertEqual(agents["reviewer"]["role"], "reviewer")
+        tasks = plan["tasks"]
+        self.assertEqual(len(tasks), 11)
+        self.assertEqual(tasks[4]["agent"], "reviewer")
+        self.assertTrue(all(t["status"] == "succeeded" for t in tasks), tasks)
+        self.assertGreaterEqual(max_active, 8)
+        self.assertEqual(tasks[0]["files"], ["src/a.py"])
+        self.assertEqual(tasks[0]["file_mode"], "write")
+        self.assertEqual(tasks[2]["files"], ["src/a.py"])
+        self.assertEqual(tasks[3]["depends_on"], ["task_1"])
+        self.assertEqual(tasks[4]["file_mode"], "read")
+        self.assertEqual(tasks[4]["files"], ["src/a.py"])
+        for marker in markers:
+            self.assertIn(marker, timing)
+        a_start, a_end = timing["PAR_A"]
+        b_start, b_end = timing["PAR_B"]
+        self.assertLess(a_start, b_end)
+        self.assertLess(b_start, a_end)
+        self.assertGreaterEqual(timing["SER_C"][0], a_end - 0.05)
+        self.assertGreaterEqual(timing["DEP_D"][0], a_end - 0.05)
+        self.assertEqual(len(worker.chat_requests), 10)
+        self.assertEqual(len(orch.chat_requests), 2)
+
+        # A dependency cycle fails cleanly before starting any worker.
+        code, started_cycle = http_json(
+            "POST",
+            base + "/api/projects/plan-files-demo/plan",
+            token=token,
+            body={"goal": "CYCLE_PLAN"},
+        )
+        self.assertEqual(code, 200, started_cycle)
+
+        def cycle_done():
+            code, data = http_json("GET", base + "/api/projects/plan-files-demo", token=token)
+            if code != 200:
+                return None
+            cycle_plan = data["project"]["plan"]
+            if cycle_plan and cycle_plan.get("status") in ("succeeded", "failed"):
+                return cycle_plan
+            return None
+
+        cycle_plan = poll(cycle_done, timeout=15.0)
+        self.assertEqual(cycle_plan["status"], "failed", cycle_plan)
+        self.assertIn("dependency cycle", cycle_plan["error"])
+        self.assertEqual(len(worker.chat_requests), 10)
+
+    def test_36_project_task_controls(self) -> None:
+        calls: list[str] = []
+        call_lock = threading.Lock()
+        slow_at: dict[str, int] = {}
+
+        def marker_for(user: str) -> str | None:
+            for marker in ("ROOT_TASK", "DEP_TASK", "IND_TASK"):
+                if marker in user:
+                    return marker
+            return None
+
+        def worker_reply(body: dict) -> str:
+            messages = body.get("messages") or []
+            user = ""
+            for message in reversed(messages):
+                if message.get("role") == "user":
+                    user = str(message.get("content") or "")
+                    break
+            marker = marker_for(user)
+            if marker is None:
+                return json.dumps(
+                    {
+                        "summary": "Task controls plan",
+                        "tasks": [
+                            {
+                                "title": "Root task",
+                                "prompt": "ROOT_TASK",
+                                "role": "coder",
+                                "fileMode": "write",
+                                "files": ["src/root.txt"],
+                            },
+                            {
+                                "title": "Dependent task",
+                                "prompt": "DEP_TASK",
+                                "role": "coder",
+                                "fileMode": "write",
+                                "files": ["src/dep.txt"],
+                                "dependsOn": [1],
+                            },
+                            {
+                                "title": "Independent task",
+                                "prompt": "IND_TASK",
+                                "role": "reviewer",
+                                "fileMode": "read",
+                                "files": ["src/root.txt"],
+                            },
+                        ],
+                    }
+                )
+            with call_lock:
+                calls.append(marker)
+                count = calls.count(marker)
+                delay = 0.8 if slow_at.get(marker) == count else 0.0
+            if delay:
+                time.sleep(delay)
+            return marker + " finished"
+
+        worker = MockProvider("worker", models=["worker/model"], responder=worker_reply)
+        self.addCleanup(worker.close)
+        cfg = mock_config(
+            {"worker": provider_def(worker, models=("worker/model",), default="worker/model")},
+            order=["worker"],
+        )
+        self.use_mock_env(cfg)
+        self.env.start()
+        base = self.env.web_base
+        token = self.env.web_token
+        poll(lambda: _health_ok(base), timeout=8.0)
+
+        with urllib.request.urlopen(base + "/", timeout=10) as response:
+            html = response.read().decode("utf-8")
+        self.assertIn("restartProjectTask", html)
+        self.assertIn("/tasks/restart", html)
+        self.assertIn("/tasks/cancel", html)
+        self.assertIn("/plan/cancel", html)
+
+        code, created = http_json(
+            "POST",
+            base + "/api/projects",
+            token=token,
+            body={"name": "controls-demo", "orchestrator": "worker"},
+        )
+        self.assertEqual(code, 200, created)
+        code, started = http_json(
+            "POST",
+            base + "/api/projects/controls-demo/plan",
+            token=token,
+            body={"goal": "Plan with a dependency"},
+        )
+        self.assertEqual(code, 200, started)
+
+        def project_view():
+            code, data = http_json("GET", base + "/api/projects/controls-demo", token=token)
+            return data.get("project") if code == 200 else None
+
+        def plan_done():
+            project = project_view()
+            if not project:
+                return None
+            plan = project.get("plan") or {}
+            return project if plan.get("status") in ("succeeded", "failed") else None
+
+        project = poll(plan_done, timeout=15.0)
+        plan = project["plan"]
+        self.assertEqual(plan["status"], "succeeded", plan)
+        tasks = {t["id"]: t for t in plan["tasks"]}
+        self.assertEqual([tasks[tid]["status"] for tid in ("task_1", "task_2", "task_3")], ["succeeded"] * 3)
+        for tid in ("task_1", "task_2", "task_3"):
+            self.assertEqual(tasks[tid]["agent_type"], "freehive")
+            self.assertEqual(tasks[tid]["provider"], "worker")
+            self.assertEqual(tasks[tid]["model"], "worker/model")
+        self.assertTrue(all(tasks[tid].get("agent") for tid in ("task_1", "task_2", "task_3")))
+        self.assertEqual(sorted(calls), ["DEP_TASK", "IND_TASK", "ROOT_TASK"])
+
+        # Restart task 1 and its dependent task 2, not task 3. Runtime
+        # agent/model fields are visible while the task is running.
+        slow_at["ROOT_TASK"] = 2
+        code, restarted = http_json(
+            "POST",
+            base + "/api/projects/controls-demo/tasks/restart",
+            token=token,
+            body={"task": "task_1", "dependents": True},
+        )
+        self.assertEqual(code, 200, restarted)
+        self.assertEqual(restarted["restarted"], ["task_1", "task_2"])
+
+        def running_root():
+            project = project_view()
+            if not project:
+                return None
+            task = (project.get("plan") or {}).get("tasks", [{}])[0]
+            return task if task.get("status") == "running" else None
+
+        running = poll(running_root, timeout=5.0)
+        self.assertEqual(running["provider"], "worker")
+        self.assertEqual(running["model"], "worker/model")
+        self.assertEqual(running["agent_type"], "freehive")
+        self.assertTrue(running.get("agent"))
+        project = poll(plan_done, timeout=15.0)
+        plan = project["plan"]
+        tasks = {t["id"]: t for t in plan["tasks"]}
+        self.assertEqual(tasks["task_1"]["attempt"], 1)
+        self.assertEqual(tasks["task_2"]["attempt"], 1)
+        self.assertEqual(tasks["task_3"].get("attempt", 0), 0)
+        self.assertEqual(calls.count("ROOT_TASK"), 2)
+        self.assertEqual(calls.count("DEP_TASK"), 2)
+        self.assertEqual(calls.count("IND_TASK"), 1)
+
+        # Failure marks dependents skipped; retry failed reruns both.
+        worker.fail_status = 500
+        code, _ = http_json(
+            "POST",
+            base + "/api/projects/controls-demo/tasks/restart",
+            token=token,
+            body={"task": "task_1", "dependents": True},
+        )
+        self.assertEqual(code, 200)
+        project = poll(plan_done, timeout=15.0)
+        tasks = {t["id"]: t for t in project["plan"]["tasks"]}
+        self.assertEqual(tasks["task_1"]["status"], "failed")
+        self.assertEqual(tasks["task_2"]["status"], "skipped")
+        self.assertEqual(tasks["task_3"]["status"], "succeeded")
+        worker.fail_status = None
+        http_json("POST", base + "/api/providers/reset", token=token, body={"provider": "worker"})
+        code, retried = http_json(
+            "POST",
+            base + "/api/projects/controls-demo/tasks/restart",
+            token=token,
+            body={"failed": True, "dependents": True},
+        )
+        self.assertEqual(code, 200, retried)
+        self.assertEqual(sorted(retried["restarted"]), ["task_1", "task_2"])
+        project = poll(plan_done, timeout=15.0)
+        tasks = {t["id"]: t for t in project["plan"]["tasks"]}
+        self.assertEqual([tasks[tid]["status"] for tid in ("task_1", "task_2", "task_3")], ["succeeded"] * 3)
+
+        # Cancel a running task.
+        slow_at["IND_TASK"] = 2
+        code, _ = http_json(
+            "POST",
+            base + "/api/projects/controls-demo/tasks/restart",
+            token=token,
+            body={"task": "task_3", "dependents": False},
+        )
+        self.assertEqual(code, 200)
+
+        def running_ind():
+            project = project_view()
+            if not project:
+                return None
+            task = (project.get("plan") or {}).get("tasks", [{}, {}, {}])[2]
+            return task if task.get("status") == "running" else None
+
+        running = poll(running_ind, timeout=5.0)
+        self.assertEqual(running["provider"], "worker")
+        self.assertEqual(running["model"], "worker/model")
+        code, cancelled = http_json(
+            "POST",
+            base + "/api/projects/controls-demo/tasks/cancel",
+            token=token,
+            body={"task": "task_3"},
+        )
+        self.assertEqual(code, 200, cancelled)
+        self.assertEqual(cancelled["cancelled"], "task_3")
+        project = poll(plan_done, timeout=15.0)
+        tasks = {t["id"]: t for t in project["plan"]["tasks"]}
+        self.assertEqual(tasks["task_3"]["status"], "cancelled")
+        self.assertIn("Cancelled", tasks["task_3"]["error"])
+
+        # Stop a running plan.
+        slow_at["ROOT_TASK"] = 4
+        code, _ = http_json(
+            "POST",
+            base + "/api/projects/controls-demo/tasks/restart",
+            token=token,
+            body={"task": "task_1", "dependents": True},
+        )
+        self.assertEqual(code, 200)
+        poll(running_root, timeout=5.0)
+        code, stopped = http_json(
+            "POST",
+            base + "/api/projects/controls-demo/plan/cancel",
+            token=token,
+            body={},
+        )
+        self.assertEqual(code, 200, stopped)
+        self.assertTrue(stopped.get("stopping"))
+        project = poll(plan_done, timeout=15.0)
+        plan = project["plan"]
+        self.assertEqual(plan["status"], "failed")
+        self.assertIn("cancelled by user", plan["error"])
+        tasks = {t["id"]: t for t in plan["tasks"]}
+        self.assertEqual(tasks["task_1"]["status"], "failed")
+        self.assertEqual(tasks["task_2"]["status"], "skipped")
+
+    def test_38_project_tasks_apply_file_changes(self) -> None:
+        def last_user(body: dict) -> str:
+            messages = body.get("messages") or []
+            return next(
+                (str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"),
+                "",
+            )
+
+        def orch_reply(body: dict) -> str:
+            return json.dumps(
+                {
+                    "summary": "Workspace change plan.",
+                    "tasks": [
+                        {
+                            "title": "Write greeting",
+                            "prompt": "WRITE_TASK: create nested/hello.txt",
+                            "role": "coder",
+                            "fileMode": "write",
+                            "files": ["nested/hello.txt"],
+                        },
+                        {
+                            "title": "Shell change",
+                            "prompt": "SHELL_TASK: create generated.txt and remove remove-me.txt",
+                            "role": "coder",
+                            "fileMode": "write",
+                            "files": ["generated.txt"],
+                            "dependsOn": [1],
+                        },
+                    ],
+                }
+            )
+
+        def worker_reply(body: dict) -> str:
+            user = last_user(body)
+            if "TOOL RESULT" in user:
+                return "Task finished."
+            if "SHELL_TASK" in user:
+                return (
+                    '```json\n{"tool": "shell", "command": '
+                    '"echo generated > generated.txt && rm -f remove-me.txt"}\n```'
+                )
+            return (
+                '```json\n{"tool": "write_file", "path": "nested/hello.txt", '
+                '"content": "hello from project worker\\n"}\n```'
+            )
+
+        orch = MockProvider("orch", models=["orch/model"], responder=orch_reply)
+        worker = MockProvider("worker", models=["worker/model"], responder=worker_reply)
+        self.addCleanup(orch.close)
+        self.addCleanup(worker.close)
+        cfg = mock_config(
+            {
+                "orch": provider_def(orch, models=("orch/model",)),
+                "worker": provider_def(worker, models=("worker/model",)),
+            },
+            order=["orch", "worker"],
+        )
+        self.use_mock_env(cfg)
+        self.env.start()
+        base = self.env.web_base
+        token = self.env.web_token
+        poll(lambda: _health_ok(base), timeout=8.0)
+
+        code, created = http_json(
+            "POST", base + "/api/projects", token=token, body={"name": "write-demo", "orchestrator": "orch"}
+        )
+        self.assertEqual(code, 200, created)
+        project_dir = Path(created["directory"])
+        (project_dir / "remove-me.txt").write_text("old\n", encoding="utf-8")
+        code, _ = http_json(
+            "POST",
+            base + "/api/projects/write-demo/agents",
+            token=token,
+            body={"name": "worker-1", "agent": "freehive", "role": "coder", "provider": "worker"},
+        )
+        self.assertEqual(code, 200)
+        code, started = http_json(
+            "POST", base + "/api/projects/write-demo/plan", token=token, body={"goal": "Change files."}
+        )
+        self.assertEqual(code, 200, started)
+
+        approval = poll(
+            lambda: next(
+                (
+                    a
+                    for a in http_json("GET", base + "/api/approvals", token=token)[1].get("approvals", [])
+                    if a.get("kind") == "shell"
+                ),
+                None,
+            ),
+            timeout=12.0,
+        )
+        code, approved = http_json(
+            "POST", base + f"/api/approvals/{approval['id']}/approve", token=token, body={}
+        )
+        self.assertEqual(code, 200, approved)
+
+        def plan_done():
+            code, data = http_json("GET", base + "/api/projects/write-demo", token=token)
+            if code != 200:
+                return None
+            plan = data["project"].get("plan") or {}
+            return data["project"] if plan.get("status") in ("succeeded", "failed") else None
+
+        project = poll(plan_done, timeout=15.0)
+        plan = project["plan"]
+        self.assertEqual(plan["status"], "succeeded", plan)
+        tasks = plan["tasks"]
+        self.assertEqual([task["status"] for task in tasks], ["succeeded", "succeeded"], tasks)
+        self.assertEqual(tasks[0]["changed_files"], ["nested/hello.txt"])
+        self.assertEqual(
+            (project_dir / "nested" / "hello.txt").read_text(encoding="utf-8"),
+            "hello from project worker\n",
+        )
+        self.assertEqual((project_dir / "generated.txt").read_text(encoding="utf-8"), "generated\n")
+        self.assertFalse((project_dir / "remove-me.txt").exists())
+
+    def test_39_orchestrator_delegation_has_no_time_limit(self) -> None:
+        def orch_reply(body: dict) -> str:
+            return json.dumps(
+                {
+                    "summary": "Slow plan from the orchestrator.",
+                    "tasks": [
+                        {
+                            "title": "Run TUI task",
+                            "prompt": "TUI_TASK: do the work slowly",
+                            "role": "coder",
+                        }
+                    ],
+                }
+            )
+
+        slow_orch = MockProvider("freebuff", models=["freebuff/model"], responder=orch_reply)
+        slow_orch.delay = 0.7
+        self.addCleanup(slow_orch.close)
+        cfg = mock_config(
+            {"freebuff": provider_def(slow_orch, models=("freebuff/model",))},
+            order=["freebuff"],
+        )
+        self.use_mock_env(cfg, FH_DELEGATE_TIMEOUT="0.2")
+        self.env.start()
+        base = self.env.web_base
+        token = self.env.web_token
+        poll(lambda: _health_ok(base), timeout=8.0)
+
+        code, created = http_json(
+            "POST",
+            base + "/api/projects",
+            token=token,
+            body={"name": "unbounded-demo", "orchestrator": "freebuff"},
+        )
+        self.assertEqual(code, 200, created)
+        code, added = http_json(
+            "POST",
+            base + "/api/projects/unbounded-demo/agents",
+            token=token,
+            body={"name": "tui-worker", "agent": "freebuff-tui", "role": "coder"},
+        )
+        self.assertEqual(code, 200, added)
+        code, started = http_json(
+            "POST",
+            base + "/api/projects/unbounded-demo/plan",
+            token=token,
+            body={"goal": "Wait for the slow orchestrator."},
+        )
+        self.assertEqual(code, 200, started)
+
+        def plan_done():
+            code, data = http_json("GET", base + "/api/projects/unbounded-demo", token=token)
+            if code != 200:
+                return None
+            plan = data["project"].get("plan") or {}
+            return data["project"] if plan.get("status") in ("succeeded", "failed") else None
+
+        project = poll(plan_done, timeout=15.0)
+        plan = project["plan"]
+        self.assertEqual(plan["status"], "succeeded", plan)
+        self.assertEqual(len(slow_orch.chat_requests), 1)
+        self.assertEqual(len(plan["tasks"]), 1)
+        self.assertEqual(plan["tasks"][0]["status"], "succeeded", plan["tasks"])
+        self.assertIn("TUI_TASK", plan["tasks"][0]["answer"])
+
+    def test_40_always_approve_setting(self) -> None:
+        self.env.start()
+        base = self.env.web_base
+        token = self.env.web_token
+        poll(lambda: _health_ok(base), timeout=8.0)
+        code, html = http_json("GET", base + "/", token=token)
+        self.assertEqual(code, 200)
+        self.assertIn("st-always-approve", html)
+        self.assertIn("Always approve", html)
+        self.make_instance()
+
+        code, settings_data = http_json("GET", base + "/api/settings", token=token)
+        self.assertEqual(code, 200, settings_data)
+        self.assertFalse(settings_data["settings"]["always_approve"])
+
+        # Invalid values are rejected.
+        code, bad = http_json(
+            "POST", base + "/api/settings", token=token, body={"always_approve": "maybe"}
+        )
+        self.assertEqual(code, 400, bad)
+
+        # Turning always approve on approves new requests without waiting.
+        code, saved = http_json(
+            "POST", base + "/api/settings", token=token, body={"always_approve": True}
+        )
+        self.assertEqual(code, 200, saved)
+        self.assertTrue(saved["saved"])
+        self.assertTrue(saved["settings"]["always_approve"])
+        cfg_on_disk = json.loads(self.env.config_file.read_text(encoding="utf-8"))
+        self.assertTrue(cfg_on_disk["always_approve"])
+
+        _, run_id = self.run_prompt("demo", "SHELL: echo auto-approved")
+        rc, wait_data = self.wait_run(run_id)
+        self.assertEqual(rc, 0, wait_data)
+        rc, res, _, _ = self.env.run_json("result", run_id)
+        self.assertEqual(rc, 0)
+        self.assertIn("shell command approved and ran: echo auto-approved", res["answer"])
+        code, approvals = http_json("GET", base + "/api/approvals", token=token)
+        self.assertEqual(code, 200, approvals)
+        self.assertEqual(approvals["approvals"], [])
+
+        # Turning it on also approves requests that are already pending.
+        code, off = http_json(
+            "POST", base + "/api/settings", token=token, body={"always_approve": False}
+        )
+        self.assertEqual(code, 200, off)
+        self.assertFalse(off["settings"]["always_approve"])
+        _, pending_run = self.run_prompt("demo", "SHELL: echo pending-approved")
+        rc, wait_data = self.wait_run(pending_run)
+        self.assertEqual(rc, 6, wait_data)
+        code, on = http_json(
+            "POST", base + "/api/settings", token=token, body={"always_approve": True}
+        )
+        self.assertEqual(code, 200, on)
+        rc, wait_data = self.wait_run(pending_run, timeout=10)
+        self.assertEqual(rc, 0, wait_data)
+        rc, res, _, _ = self.env.run_json("result", pending_run)
+        self.assertEqual(rc, 0)
+        self.assertIn("shell command approved and ran: echo pending-approved", res["answer"])
+
+        # Turning it off makes later requests wait again.
+        code, off = http_json(
+            "POST", base + "/api/settings", token=token, body={"always_approve": False}
+        )
+        self.assertEqual(code, 200, off)
+        _, wait_run_id = self.run_prompt("demo", "SHELL: echo needs-decision")
+        rc, wait_data = self.wait_run(wait_run_id)
+        self.assertEqual(rc, 6, wait_data)
+        req_id = wait_data["approval"]["id"]
+        code, approved = http_json(
+            "POST", base + f"/api/approvals/{req_id}/approve", token=token, body={}
+        )
+        self.assertEqual(code, 200, approved)
+        rc, wait_data = self.wait_run(wait_run_id)
+        self.assertEqual(rc, 0, wait_data)
+
+    def test_41_restart_service_cli_and_web(self) -> None:
+        # The service starts the web dashboard; `fh web` prints its URL.
+        rc, web_info, out, err = self.env.run_json("web")
+        self.assertEqual(rc, 0, out + err)
+        self.assertTrue(web_info["running"])
+        base = self.env.web_base
+        token = self.env.web_token
+        self.assertEqual(web_info["url"], f"{base}/?token={token}")
+        self.assertEqual(web_info["port"], self.env.web_port)
+        poll(lambda: _health_ok(base), timeout=8.0)
+
+        rc, first, out, err = self.env.run_json("service", "status")
+        self.assertEqual(rc, 0, out + err)
+        pid1 = first["pid"]
+        self.assertTrue(first["web"]["running"])
+        self.assertEqual(first["web"]["port"], self.env.web_port)
+
+        # CLI restart stops the old process and starts a new one with web.
+        rc, restarted, out, err = self.env.run_json("service", "restart")
+        self.assertEqual(rc, 0, out + err)
+        self.assertTrue(restarted["restarted"])
+        self.assertTrue(restarted["running"])
+        self.assertTrue(restarted["web"]["running"])
+        self.assertNotEqual(restarted["pid"], pid1)
+        rc, status_after, out, err = self.env.run_json("service", "status")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(status_after["pid"], restarted["pid"])
+        self.assertNotEqual(status_after["pid"], pid1)
+        poll(lambda: _health_ok(base), timeout=8.0)
+
+        # Web dashboard has the button and the API restarts the service.
+        code, html = http_json("GET", base + "/", token=token)
+        self.assertEqual(code, 200)
+        self.assertIn("st-restart-service", html)
+        self.assertIn("Restart service", html)
+        self.assertIn("restartService", html)
+
+        code, before = http_json("GET", base + "/api/service", token=token)
+        self.assertEqual(code, 200, before)
+        pid2 = before["pid"]
+        code, result = http_json("POST", base + "/api/service/restart", token=token, body={})
+        self.assertEqual(code, 200, result)
+        self.assertTrue(result.get("restarting"))
+
+        def restarted_service():
+            try:
+                status_code, view = http_json("GET", base + "/api/service", token=token, timeout=2.0)
+            except Exception:
+                return None
+            if (
+                status_code == 200
+                and isinstance(view, dict)
+                and view.get("pid") != pid2
+                and (view.get("web") or {}).get("running")
+            ):
+                return view
+            return None
+
+        after = poll(restarted_service, timeout=12.0)
+        self.assertNotEqual(after["pid"], pid2)
+        self.assertTrue(after["web"]["running"])
+        poll(lambda: _health_ok(base), timeout=8.0)
+
+        # Stopping the service also stops the website.
+        rc, stopped, out, err = self.env.run_json("service", "stop")
+        self.assertEqual(rc, 0, out + err)
+        poll(lambda: not _health_ok(base), timeout=8.0)
+
+    def test_42_provider_model_dropdowns(self) -> None:
+        self.env.start()
+        base = self.env.web_base
+        token = self.env.web_token
+        poll(lambda: _health_ok(base), timeout=8.0)
+        code, html = http_json("GET", base + "/", token=token)
+        self.assertEqual(code, 200)
+        select_ids = (
+            "ov-run-provider", "ov-run-model", "pj-new-model", "pj-orch-model",
+            "pj-agent-provider", "pj-agent-model", "ag-provider", "ag-model",
+            "ag-run-provider", "ag-run-model", "sd-provider", "sd-model",
+            "sc-provider", "sc-model", "us-provider", "us-model",
+            "st-default-provider", "st-provider-order",
+        )
+        for select_id in select_ids:
+            self.assertIn(f'<select id="{select_id}"', html)
+            self.assertNotIn(f'<input id="{select_id}"', html)
+        self.assertIn("loadAiOptions", html)
+        self.assertIn("fillModelSelect", html)
+        self.assertIn("moveProviderOrder", html)
+
+        # The dropdowns get their options from the provider and model APIs.
+        code, providers = http_json("GET", base + "/api/providers", token=token)
+        self.assertEqual(code, 200, providers)
+        self.assertIn("kilo", {p["id"] for p in providers["providers"]})
+        code, models = http_json("GET", base + "/api/models", token=token)
+        self.assertEqual(code, 200, models)
+        self.assertIn("kilo", {m["provider"] for m in models["models"]})
+
+    def test_43_project_task_failsafe_retries(self) -> None:
+        def orch_reply(body: dict) -> str:
+            return json.dumps(
+                {
+                    "summary": "Failsafe plan",
+                    "tasks": [
+                        {
+                            "title": "Flaky task",
+                            "prompt": "FLAKY_TASK",
+                            "role": "coder",
+                            "fileMode": "write",
+                            "files": ["flaky.txt"],
+                        },
+                        {
+                            "title": "Dependent task",
+                            "prompt": "DEPENDENT_TASK",
+                            "role": "coder",
+                            "fileMode": "write",
+                            "files": ["dependent.txt"],
+                            "dependsOn": [1],
+                        },
+                    ],
+                }
+            )
+
+        orch = MockProvider("orch", models=["orch/model"], responder=orch_reply)
+        worker = MockProvider(
+            "worker", models=["worker/model"], responder=lambda body: "Task finished."
+        )
+        backup1 = MockProvider("backup1", models=["backup1/model"])
+        backup2 = MockProvider("backup2", models=["backup2/model"])
+        self.addCleanup(orch.close)
+        self.addCleanup(worker.close)
+        self.addCleanup(backup1.close)
+        self.addCleanup(backup2.close)
+        cfg = mock_config(
+            {
+                "orch": provider_def(orch, models=("orch/model",)),
+                "worker": provider_def(worker, models=("worker/model",)),
+                "backup1": provider_def(
+                    backup1, models=("backup1/model",), default="backup1/model"
+                ),
+                "backup2": provider_def(
+                    backup2, models=("backup2/model",), default="backup2/model"
+                ),
+            },
+            order=["orch", "worker", "backup1", "backup2"],
+        )
+        self.use_mock_env(cfg)
+        self.env.start()
+        base = self.env.web_base
+        token = self.env.web_token
+        poll(lambda: _health_ok(base), timeout=8.0)
+
+        code, html = http_json("GET", base + "/", token=token)
+        self.assertEqual(code, 200)
+        self.assertIn("3 different providers", html)
+
+        code, created = http_json(
+            "POST",
+            base + "/api/projects",
+            token=token,
+            body={"name": "failsafe-demo", "orchestrator": "orch"},
+        )
+        self.assertEqual(code, 200, created)
+        code, added = http_json(
+            "POST",
+            base + "/api/projects/failsafe-demo/agents",
+            token=token,
+            body={
+                "name": "coder-1",
+                "agent": "freehive",
+                "role": "coder",
+                "provider": "worker",
+                "model": "worker/model",
+            },
+        )
+        self.assertEqual(code, 200, added)
+
+        def start_and_wait(goal: str):
+            code, started = http_json(
+                "POST",
+                base + "/api/projects/failsafe-demo/plan",
+                token=token,
+                body={"goal": goal},
+            )
+            self.assertEqual(code, 200, started)
+
+            def plan_done():
+                code, data = http_json(
+                    "GET", base + "/api/projects/failsafe-demo", token=token
+                )
+                if code != 200:
+                    return None
+                plan = data["project"].get("plan") or {}
+                return plan if plan.get("status") in ("succeeded", "failed") else None
+
+            return poll(plan_done, timeout=25.0)
+
+        def notifications() -> list[dict]:
+            code, data = http_json("GET", base + "/api/notifications", token=token)
+            self.assertEqual(code, 200, data)
+            return list(data.get("notifications") or [])
+
+        # Worker and backup1 fail; backup2 finishes on the third distinct provider.
+        worker.fail_status = 500
+        worker.fail_remaining = None
+        backup1.fail_status = 500
+        backup1.fail_remaining = None
+        backup2.fail_status = None
+        backup2.fail_remaining = None
+        before_chat = {
+            "worker": len(worker.chat_requests),
+            "backup1": len(backup1.chat_requests),
+            "backup2": len(backup2.chat_requests),
+            "orch": len(orch.chat_requests),
+        }
+        plan = start_and_wait("Flaky task plan")
+        self.assertEqual(plan["status"], "succeeded", plan)
+        tasks = {t["id"]: t for t in plan["tasks"]}
+        self.assertEqual(tasks["task_1"]["status"], "succeeded", tasks)
+        self.assertEqual(tasks["task_1"].get("retries"), 2, tasks["task_1"])
+        self.assertEqual(tasks["task_1"].get("provider"), "backup2", tasks["task_1"])
+        self.assertEqual(tasks["task_2"]["status"], "succeeded", tasks)
+        self.assertEqual(tasks["task_2"].get("retries"), 2, tasks["task_2"])
+        self.assertEqual(len(worker.chat_requests) - before_chat["worker"], 2)
+        self.assertEqual(len(backup1.chat_requests) - before_chat["backup1"], 2)
+        self.assertEqual(len(backup2.chat_requests) - before_chat["backup2"], 2)
+        self.assertEqual(len(orch.chat_requests) - before_chat["orch"], 1)
+        self.assertFalse(
+            any(n["kind"] == "project_fatal_error" for n in notifications())
+        )
+        self.assertTrue(
+            any(
+                n["kind"] == "project_plan_finished" and n["ref"] == "failsafe-demo"
+                for n in notifications()
+            )
+        )
+
+        # All three distinct providers failing fails the task, skips dependents,
+        # and sends one fatal alert. The orchestrator provider is not tried.
+        backup2.fail_status = 500
+        backup2.fail_remaining = None
+        before_chat = {
+            "worker": len(worker.chat_requests),
+            "backup1": len(backup1.chat_requests),
+            "backup2": len(backup2.chat_requests),
+            "orch": len(orch.chat_requests),
+        }
+        before_ids = {n["id"] for n in notifications()}
+        plan = start_and_wait("Fatal task plan")
+        self.assertEqual(plan["status"], "failed", plan)
+        self.assertIn("Fatal project error", plan["error"])
+        self.assertIn("3 different providers failed", plan["error"])
+        tasks = {t["id"]: t for t in plan["tasks"]}
+        self.assertEqual(tasks["task_1"]["status"], "failed", tasks)
+        self.assertEqual(tasks["task_1"].get("retries"), 2, tasks["task_1"])
+        self.assertEqual(tasks["task_1"].get("provider"), "backup2", tasks["task_1"])
+        self.assertEqual(tasks["task_2"]["status"], "skipped", tasks)
+        self.assertEqual(len(worker.chat_requests) - before_chat["worker"], 1)
+        self.assertEqual(len(backup1.chat_requests) - before_chat["backup1"], 1)
+        self.assertEqual(len(backup2.chat_requests) - before_chat["backup2"], 1)
+        self.assertEqual(len(orch.chat_requests) - before_chat["orch"], 1)
+        new_notifications = [n for n in notifications() if n["id"] not in before_ids]
+        fatal = [n for n in new_notifications if n["kind"] == "project_fatal_error"]
+        self.assertEqual(len(fatal), 1, new_notifications)
+        self.assertIn("Fatal project error", fatal[0]["title"])
+        self.assertEqual(fatal[0]["level"], "error")
+        self.assertEqual(fatal[0]["ref"], "failsafe-demo")
+        self.assertIn("task_1", fatal[0]["body"])
+        self.assertFalse(
+            any(n["kind"] == "project_plan_finished" for n in new_notifications),
+            new_notifications,
+        )
+
+    def test_45_project_task_retry_continues_prior_context(self) -> None:
+        def orch_reply(body: dict) -> str:
+            return json.dumps(
+                {
+                    "summary": "Continuation plan",
+                    "tasks": [
+                        {
+                            "title": "Continue task",
+                            "prompt": "CONTINUE_TASK: write progress.txt and finish",
+                            "role": "coder",
+                            "fileMode": "write",
+                            "files": ["progress.txt"],
+                        }
+                    ],
+                }
+            )
+
+        def last_user(body: dict) -> str:
+            messages = body.get("messages") or []
+            return next(
+                (
+                    str(m.get("content") or "")
+                    for m in reversed(messages)
+                    if m.get("role") == "user"
+                ),
+                "",
+            )
+
+        worker: MockProvider
+
+        def worker_reply(body: dict) -> str:
+            messages = body.get("messages") or []
+            user_texts = [
+                str(m.get("content") or "")
+                for m in messages
+                if m.get("role") == "user"
+            ]
+            current = last_user(body)
+            if "Continue the work of the previous worker agent" in current:
+                return "Continued and finished."
+            if "CONTINUE_TASK" in current:
+                # Let this attempt change one file, then make the next model
+                # call fail so the task retry must continue from that work.
+                worker.fail_status = 500
+                worker.fail_remaining = 1
+                return (
+                    '```json\n{"tool": "write_file", "path": "progress.txt", '
+                    '"content": "partial work\\n"}\n```'
+                )
+            if any(text.startswith("TOOL RESULT") for text in user_texts):
+                return "Task finished."
+            return "Unexpected prompt."
+
+        orch = MockProvider("orch", models=["orch/model"], responder=orch_reply)
+        worker = MockProvider("worker", models=["worker/model"], responder=worker_reply)
+        backup = MockProvider(
+            "backup",
+            models=["backup/model"],
+            responder=lambda body: "Continued and finished.",
+        )
+        self.addCleanup(orch.close)
+        self.addCleanup(worker.close)
+        self.addCleanup(backup.close)
+        cfg = mock_config(
+            {
+                "orch": provider_def(orch, models=("orch/model",)),
+                "worker": provider_def(worker, models=("worker/model",)),
+                "backup": provider_def(
+                    backup, models=("backup/model",), default="backup/model"
+                ),
+            },
+            order=["orch", "worker", "backup"],
+        )
+        self.use_mock_env(cfg)
+        self.env.start()
+        base = self.env.web_base
+        token = self.env.web_token
+        poll(lambda: _health_ok(base), timeout=8.0)
+
+        code, created = http_json(
+            "POST",
+            base + "/api/projects",
+            token=token,
+            body={"name": "continue-demo", "orchestrator": "orch"},
+        )
+        self.assertEqual(code, 200, created)
+        project_dir = Path(created["directory"])
+        code, added = http_json(
+            "POST",
+            base + "/api/projects/continue-demo/agents",
+            token=token,
+            body={
+                "name": "coder-1",
+                "agent": "freehive",
+                "role": "coder",
+                "provider": "worker",
+                "model": "worker/model",
+            },
+        )
+        self.assertEqual(code, 200, added)
+        code, started = http_json(
+            "POST",
+            base + "/api/projects/continue-demo/plan",
+            token=token,
+            body={"goal": "Continue the task after a failure."},
+        )
+        self.assertEqual(code, 200, started)
+
+        def plan_done():
+            code, data = http_json(
+                "GET", base + "/api/projects/continue-demo", token=token
+            )
+            if code != 200:
+                return None
+            plan = data["project"].get("plan") or {}
+            return data["project"] if plan.get("status") in ("succeeded", "failed") else None
+
+        project = poll(plan_done, timeout=25.0)
+        plan = project["plan"]
+        self.assertEqual(plan["status"], "succeeded", plan)
+        tasks = {t["id"]: t for t in plan["tasks"]}
+        task = tasks["task_1"]
+        self.assertEqual(task["status"], "succeeded", task)
+        self.assertEqual(task.get("retries"), 1, task)
+        self.assertNotIn("continuation", task)
+        self.assertIn("progress.txt", task.get("changed_files") or [], task)
+        self.assertEqual(
+            (project_dir / "progress.txt").read_text(encoding="utf-8"),
+            "partial work\n",
+        )
+        self.assertEqual(task.get("provider"), "backup", task)
+        self.assertEqual(task.get("model"), "backup/model", task)
+        self.assertEqual(len(worker.chat_requests), 2, worker.chat_requests)
+        self.assertEqual(len(backup.chat_requests), 1, backup.chat_requests)
+        retry_body = backup.chat_requests[0]["body"]
+        retry_messages = retry_body.get("messages") or []
+        history_text = "\n".join(str(m.get("content") or "") for m in retry_messages)
+        self.assertIn("CONTINUE_TASK", history_text)
+        self.assertIn("TOOL RESULT", history_text)
+        self.assertIn("write_file", history_text)
+        retry_prompt = last_user(retry_body)
+        self.assertIn("Continue the work of the previous worker agent", retry_prompt)
+        self.assertIn("mock failure 500", retry_prompt)
+        self.assertIn("progress.txt", retry_prompt)
+
+    def test_44_always_auto_approve_button_persists(self) -> None:
+        self.env.start()
+        base = self.env.web_base
+        token = self.env.web_token
+        poll(lambda: _health_ok(base), timeout=8.0)
+
+        code, html = http_json("GET", base + "/", token=token)
+        self.assertEqual(code, 200)
+        self.assertIn("ap-always-approve", html)
+        self.assertIn("Always auto-approve", html)
+        self.assertIn("toggleAlwaysAutoApprove", html)
+        self.assertIn("st-always-approve", html)
+        self.make_instance()
+
+        code, approvals = http_json("GET", base + "/api/approvals", token=token)
+        self.assertEqual(code, 200, approvals)
+        self.assertFalse(approvals["always_approve"])
+
+        # The Approvals tab button saves the same always_approve preference.
+        code, saved = http_json(
+            "POST", base + "/api/settings", token=token, body={"always_approve": True}
+        )
+        self.assertEqual(code, 200, saved)
+        self.assertTrue(saved["settings"]["always_approve"])
+        cfg_on_disk = json.loads(self.env.config_file.read_text(encoding="utf-8"))
+        self.assertTrue(cfg_on_disk["always_approve"])
+        code, approvals = http_json("GET", base + "/api/approvals", token=token)
+        self.assertEqual(code, 200, approvals)
+        self.assertTrue(approvals["always_approve"])
+
+        # The saved preference survives a service restart and still works.
+        rc, restarted, out, err = self.env.run_json("service", "restart")
+        self.assertEqual(rc, 0, out + err)
+        self.assertTrue(restarted.get("restarted"))
+        code, settings_after = http_json("GET", base + "/api/settings", token=token)
+        self.assertEqual(code, 200, settings_after)
+        self.assertTrue(settings_after["settings"]["always_approve"])
+        code, approvals_after = http_json("GET", base + "/api/approvals", token=token)
+        self.assertEqual(code, 200, approvals_after)
+        self.assertTrue(approvals_after["always_approve"])
+        _, run_id = self.run_prompt("demo", "SHELL: echo persisted-auto-approved")
+        rc, wait_data = self.wait_run(run_id)
+        self.assertEqual(rc, 0, wait_data)
+        rc, result, _, _ = self.env.run_json("result", run_id)
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            "shell command approved and ran: echo persisted-auto-approved",
+            result["answer"],
+        )
+
+        # Turning it off is saved too.
+        code, off = http_json(
+            "POST", base + "/api/settings", token=token, body={"always_approve": False}
+        )
+        self.assertEqual(code, 200, off)
+        code, approvals_off = http_json("GET", base + "/api/approvals", token=token)
+        self.assertEqual(code, 200, approvals_off)
+        self.assertFalse(approvals_off["always_approve"])
+        cfg_off = json.loads(self.env.config_file.read_text(encoding="utf-8"))
+        self.assertFalse(cfg_off["always_approve"])
+
+    def test_35_tmux_tui_survives_service_restart(self) -> None:
+        tmux_exe = shutil.which("tmux")
+        if not tmux_exe:
+            self.skipTest("tmux is not installed")
+        self.env.close()
+        sock = Path(tempfile.mkdtemp(prefix="fh-tmux-sock-"))
+        tmux_path = str(Path(tmux_exe).parent)
+        self.env = Env(
+            backend="fake",
+            PATH=f"{tmux_path}:{os.environ.get('PATH', '')}",
+            TMUX_TMPDIR=str(sock),
+            FH_TMUX="1",
+        )
+        try:
+            # A pre-existing tmux server can keep an environment with secrets
+            # (and stale HOME/config dirs). New FreeHive panes must not inherit it.
+            pre_env = self.env.env({"GROQ_API_KEY": "preexisting-tmux-secret"})
+            subprocess.run(
+                [tmux_exe, "new-session", "-d", "-s", "fh_preexisting", "sleep 60"],
+                env=pre_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.env.start()
+            rc, started, out, err = self.env.run_json(
+                "tui", "start", str(self.env.workspace), "--name", "Persist TUI", "--rows", "24", "--cols", "90"
+            )
+            self.assertEqual(rc, 0, out + err)
+            self.assertEqual(started.get("backend"), "tmux")
+            self.assertTrue(str(started.get("tmux_session") or "").startswith("fh_"))
+            tui_id = started["id"]
+            rc, _, out, err = self.env.run_json("tui", "send", tui_id, "persist me", "--enter")
+            self.assertEqual(rc, 0, out + err)
+            poll(
+                lambda: "Freebuff TUI reply: persist me"
+                in self.env.run_json("tui", "view", tui_id)[1]["screen"]["text"],
+                timeout=10.0,
+            )
+            server_env = subprocess.run(
+                [tmux_exe, "show-environment", "-g"],
+                env=self.env.env(),
+                capture_output=True,
+                text=True,
+            ).stdout
+            self.assertIn("preexisting-tmux-secret", server_env)
+            pane_pid = int(started["pid"])
+            descendants: list[int] = []
+            stack = [pane_pid]
+            while stack:
+                current = stack.pop()
+                try:
+                    children = Path(f"/proc/{current}/task/{current}/children").read_text().split()
+                except OSError:
+                    children = []
+                for child in children:
+                    child_pid = int(child)
+                    descendants.append(child_pid)
+                    stack.append(child_pid)
+            tui_envs: list[str] = []
+            for pid in descendants:
+                try:
+                    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
+                    if "fake_freebuff_tui.py" in cmdline:
+                        tui_envs.append(
+                            Path(f"/proc/{pid}/environ").read_bytes().decode("utf-8", "replace")
+                        )
+                except OSError:
+                    continue
+            self.assertTrue(tui_envs, "could not find the TUI child process environment")
+            joined_env = "\n".join(tui_envs)
+            self.assertIn(f"HOME={self.env.home}", joined_env)
+            self.assertIn(f"FH_FREEBUFF_CONFIG_DIR={self.env.config_dir / 'manicode'}", joined_env)
+            self.assertNotIn("preexisting-tmux-secret", joined_env)
+            rc, stop, out, err = self.env.run_json("service", "stop")
+            self.assertEqual(rc, 0, out + err)
+            live = subprocess.run(
+                [tmux_exe, "list-sessions", "-F", "#{session_name}"],
+                env=self.env.env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn(started["tmux_session"], live.stdout)
+            self.env.start()
+            rc, listed, out, err = self.env.run_json("tui", "list")
+            self.assertEqual(rc, 0, out + err)
+            self.assertEqual(listed.get("backend"), "tmux")
+            restored = [s for s in listed["sessions"] if s["id"] == tui_id]
+            self.assertTrue(restored and restored[0]["alive"], listed)
+            self.assertEqual(restored[0]["backend"], "tmux")
+            rc, viewed, out, err = self.env.run_json("tui", "view", tui_id)
+            self.assertEqual(rc, 0, out + err)
+            self.assertIn("Freebuff TUI reply: persist me", viewed["screen"]["text"])
+            rc, _, out, err = self.env.run_json("tui", "send", tui_id, "after restart", "--enter")
+            self.assertEqual(rc, 0, out + err)
+            poll(
+                lambda: "Freebuff TUI reply: after restart"
+                in self.env.run_json("tui", "view", tui_id)[1]["screen"]["text"],
+                timeout=10.0,
+            )
+            rc, closed, out, err = self.env.run_json("tui", "stop", tui_id)
+            self.assertEqual(rc, 0, out + err)
+            self.assertFalse(closed["session"]["alive"])
+            live2 = subprocess.run(
+                [tmux_exe, "list-sessions", "-F", "#{session_name}"],
+                env=self.env.env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotIn(started["tmux_session"], live2.stdout)
+        finally:
+            try:
+                self.env.run("service", "stop", "--json", timeout=10)
+            except Exception:
+                pass
+            subprocess.run(
+                [tmux_exe, "kill-server"], env=self.env.env(), capture_output=True, text=True
+            )
+            shutil.rmtree(sock, ignore_errors=True)
+
+    def test_37_tui_long_prompts_attachments_and_completion_failsafes(self) -> None:
+        self.env.start()
+        # Freebuff stores long prompts as text attachments (empty content).
+        long_prompt = "ATTACH_PROMPT LARGE_ANSWER " + ("large request detail " * 180) + "end marker"
+        rc, deleg, out, err = self.env.run_json(
+            "delegate", "--agent", "freebuff-tui", long_prompt
+        )
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(deleg["provider"], "freebuff-tui")
+        self.assertIn("LARGE ANSWER START", deleg["answer"])
+        self.assertIn("LARGE ANSWER END", deleg["answer"])
+        self.assertGreater(len(deleg["answer"]), 20000)
+
+        # A stored prompt with no text at all still resolves via the new-message
+        # fallback in its new chat log.
+        rc, opaque, out, err = self.env.run_json(
+            "delegate", "--agent", "freebuff-tui", "OPAQUE_PROMPT first user turn"
+        )
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("Freebuff TUI reply: OPAQUE_PROMPT first user turn", opaque["answer"])
+
+        # An empty completed assistant turn (tools only) and an automatic
+        # "continue" turn must not stop the answer from being found.
+        rc, cont, out, err = self.env.run_json(
+            "delegate", "--agent", "freebuff-tui", "ATTACH_PROMPT EMPTY_THEN_CONTINUE"
+        )
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("Final answer after continue for EMPTY_THEN_CONTINUE.", cont["answer"])
+
+        # Direct checks for chat-log parsing failsafes.
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from unittest import mock
+        from freehive import tui as tui_mod
+
+        cfg = self.env.tmp / "tui-unit-cfg"
+        prompt = "Plan this big request " + ("with details " * 220)
+
+        with mock.patch.dict(os.environ, {"FH_FREEBUFF_CONFIG_DIR": str(cfg / "manicode")}):
+
+            def make_task(case: str, messages: list[dict], task_prompt: str = prompt):
+                ws = self.env.tmp / f"tui-unit-{case}"
+                ws.mkdir()
+                chat_dir = cfg / "manicode" / "projects" / ws.name / "chats" / "001"
+                chat_dir.mkdir(parents=True)
+                (chat_dir / "chat-messages.json").write_text(
+                    json.dumps(messages, ensure_ascii=False), encoding="utf-8"
+                )
+                return tui_mod.FreebuffTuiTask(manager=None, cwd=str(ws), prompt=task_prompt)  # type: ignore[arg-type]
+
+            def assistant(msg_id: str, text: str) -> dict:
+                return {
+                    "id": msg_id,
+                    "variant": "ai",
+                    "isComplete": True,
+                    "blocks": [{"type": "text", "textType": "text", "content": text}],
+                    "timestamp": "01:00 AM",
+                }
+
+            # Long prompt stored only as a text attachment.
+            attach_task = make_task(
+                "attach",
+                [
+                    {
+                        "id": "u1",
+                        "variant": "user",
+                        "content": "",
+                        "textAttachments": [{"id": "a1", "content": prompt}],
+                        "timestamp": "01:00 AM",
+                    },
+                    assistant("a1", "attachment answer"),
+                ],
+            )
+            data, done = attach_task._find_progress()
+            self.assertIsNotNone(data)
+            self.assertIsNotNone(done)
+            self.assertEqual(done["text"], "attachment answer")
+
+            # Whitespace/wrapping differences in the stored prompt.
+            wrap_task = make_task(
+                "wrap",
+                [
+                    {
+                        "id": "u2",
+                        "variant": "user",
+                        "content": prompt.replace(" ", "\n"),
+                        "timestamp": "01:00 AM",
+                    },
+                    assistant("a2", "wrapped answer"),
+                ],
+            )
+            data, done = wrap_task._find_progress()
+            self.assertIsNotNone(done)
+            self.assertEqual(done["text"], "wrapped answer")
+
+            # Unknown prompt schema: new chat log has a user turn but no text.
+            opaque_task = make_task(
+                "opaque",
+                [
+                    {"id": "u3", "variant": "user", "content": "", "timestamp": "01:00 AM"},
+                    assistant("a3", "fallback answer"),
+                ],
+            )
+            data, done = opaque_task._find_progress()
+            self.assertIsNotNone(done)
+            self.assertEqual(done["text"], "fallback answer")
+
+            # An interrupted completed turn and a later "continue" turn: keep
+            # scanning until a real final answer appears.
+            continue_task = make_task(
+                "continue",
+                [
+                    {"id": "u4", "variant": "user", "content": prompt, "timestamp": "01:00 AM"},
+                    assistant("a4", "[response interrupted]"),
+                    {"id": "u5", "variant": "user", "content": "continue", "timestamp": "01:01 AM"},
+                    assistant("a5", "final after continue"),
+                ],
+            )
+            data, done = continue_task._find_progress()
+            self.assertIsNotNone(done)
+            self.assertEqual(done["text"], "final after continue")
+
+            # Final-scan failsafe: a new chat log with only a completed answer
+            # is accepted just before a task ends, but not during normal polling.
+            orphan_task = make_task("orphan", [assistant("a6", "orphan answer")])
+            self.assertEqual(orphan_task._find_progress(), (None, None))
+            data, done = orphan_task._find_progress(final=True)
+            self.assertIsNotNone(data)
+            self.assertIsNotNone(done)
+            self.assertEqual(done["text"], "orphan answer")
 
 
 # ---------------------------------------------------------------------------

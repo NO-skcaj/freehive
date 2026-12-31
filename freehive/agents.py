@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from . import keychain
-from .common import dedupe, preview
+from .common import MAX_LINE, SUBAGENT_ROLES, dedupe, preview
 
 AGENT_IDS = ("freehive", "freebuff-tui", "omp", "amp", "interpreter")
 CLI_AGENT_IDS = ("omp", "amp", "interpreter")
@@ -54,11 +54,12 @@ AGENT_META: dict[str, dict[str, Any]] = {
     },
     "freebuff-tui": {
         "label": "Freebuff TUI",
-        "kind": "tui",
+        "kind": "agentic",
         "binary_env": "FH_FREEBUFF_BIN",
         "binary_default": "freebuff",
-        "description": "Drives the installed Freebuff TUI in a workspace and reads its chat log for the answer.",
+        "description": "Agentic provider: drives the installed Freebuff TUI in a workspace and reads its chat log for the answer. Needs no API key.",
         "allows_model": False,
+        "keyless": True,
         "credential": None,
     },
     "omp": {
@@ -103,6 +104,24 @@ AGENT_META: dict[str, dict[str, Any]] = {
 }
 
 
+# Installed agents that are also exposed as keyless ("agentic") providers in
+# provider listings, auth status, models and the web dashboard. They are not
+# HTTP endpoints: FreeHive runs the installed agent instead of a chat request.
+AGENTIC_PROVIDERS: dict[str, dict[str, Any]] = {
+    "freebuff-tui": {
+        "label": "Freebuff TUI",
+        "kind": "agentic",
+        "keyless": True,
+        "model": "freebuff-tui",
+        "roles": list(SUBAGENT_ROLES),
+        "notes": (
+            "Agentic provider backed by the installed Freebuff TUI (freebuff CLI). "
+            "It uses its own Freebuff login and needs no FreeHive API key."
+        ),
+    },
+}
+
+
 def agent_meta(agent: str) -> dict[str, Any]:
     return AGENT_META.get(str(agent or "").strip().lower(), {})
 
@@ -121,6 +140,21 @@ def agent_allows_model(agent: str) -> bool:
 
 def agent_credential(provider_id: str) -> dict[str, Any] | None:
     return AGENT_CREDENTIALS.get(str(provider_id or "").strip().lower())
+
+
+def agentic_provider(provider_id: str) -> dict[str, Any] | None:
+    return AGENTIC_PROVIDERS.get(str(provider_id or "").strip().lower())
+
+
+def is_agentic_provider(provider_id: str) -> bool:
+    return agentic_provider(provider_id) is not None
+
+
+def agentic_provider_available(provider_id: str) -> bool:
+    """Return True when the external program behind an agentic provider exists."""
+    if not is_agentic_provider(provider_id):
+        return False
+    return agent_available(provider_id)
 
 
 def binary_for(agent: str) -> str:
@@ -352,7 +386,7 @@ class CliAgentTask:
     async def run(
         self,
         *,
-        timeout: float,
+        timeout: float | None,
         on_event: Callable[[str, dict[str, Any]], Any] | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
@@ -385,6 +419,7 @@ class CliAgentTask:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
+                limit=MAX_LINE,
             )
         except Exception as exc:
             return {
@@ -555,9 +590,14 @@ class CliAgentTask:
                     last_error = str(obj.get("message") or last_error)
 
         async def read_stdout() -> None:
+            nonlocal last_error
             assert proc.stdout is not None
             while True:
-                line = await proc.stdout.readline()
+                try:
+                    line = await proc.stdout.readline()
+                except (ValueError, asyncio.LimitOverrunError) as exc:
+                    last_error = f"{label} output line exceeded the size limit: {exc}"
+                    break
                 if not line:
                     break
                 decoded = line.decode("utf-8", "replace")
@@ -576,13 +616,13 @@ class CliAgentTask:
         err_task = asyncio.create_task(read_stderr())
         timed_out = False
         cancelled = False
-        deadline = started + max(0.1, float(timeout))
+        deadline = None if timeout is None else started + max(0.1, float(timeout))
         while not out_task.done():
             if self._cancelled or (cancel_check is not None and cancel_check()):
                 cancelled = True
                 await self.cancel()
                 break
-            if time.time() >= deadline:
+            if deadline is not None and time.time() >= deadline:
                 timed_out = True
                 await self.cancel()
                 break
@@ -610,7 +650,11 @@ class CliAgentTask:
         elif timed_out:
             status = "timeout"
             answer = ""
-            error = f"{label} did not finish within {timeout:g}s."
+            error = (
+                f"{label} did not finish within {float(timeout):g}s."
+                if timeout is not None
+                else f"{label} did not finish."
+            )
         elif returncode == 0 and answer:
             status = "succeeded"
             error = None
@@ -660,6 +704,7 @@ class CliAgentTask:
             "elapsed_ms": elapsed_ms,
             "omp_session_id": omp_session_id,
             "exit_code": returncode,
+            "partial": "".join(plain_chunks).strip() if status != "succeeded" else "",
         }
 
 

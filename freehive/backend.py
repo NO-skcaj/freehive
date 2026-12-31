@@ -63,6 +63,8 @@ class NodeBridge:
         log: Callable[..., None] | None = None,
         redact_keys: list[str] | None = None,
         script: str = "agent.mjs",
+        extra_system: str = "",
+        save_on_failure: bool = False,
     ) -> None:
         self.run_id = run_id
         self.session_id = session_id
@@ -79,6 +81,8 @@ class NodeBridge:
         self.log = log
         self.redact_keys = [k for k in (redact_keys or []) if k]
         self.script = script
+        self.extra_system = extra_system
+        self.save_on_failure = bool(save_on_failure)
         self.adapter_dir = adapter_dir()
         self.node = os.environ.get("FH_NODE") or "node"
         self.proc: asyncio.subprocess.Process | None = None
@@ -130,6 +134,8 @@ class NodeBridge:
                 "fallback": bool(self.fallback),
                 "subagentTargets": self.subagent_targets,
                 "roles": self.roles,
+                "system": self.extra_system,
+                "saveOnFailure": self.save_on_failure,
             }
         )
 
@@ -219,7 +225,7 @@ class NodeBridge:
         task = self._stderr_task
         if task is not None and not task.done():
             task.cancel()
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(BaseException):
                 await task
 
 

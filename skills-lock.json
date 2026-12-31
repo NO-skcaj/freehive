@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "web-form-select-and-combobox": {
+      "commit": "a0ccbe54f8bebfbd65e2cea7874910c01c3cd2a2",
+      "computedHash": "c2ad103d1acd73063b63cf0a3e9c4385d402365da8cfd490430e2d5fbd845cc4",
+      "skillPath": "skills/web-form-select-and-combobox/SKILL.md",
+      "source": "therealvandad/claude-web-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "@oh-my-pi/omp-stats": "^19.9.0"
+  }
+}

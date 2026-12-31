@@ -26,7 +26,7 @@ import sys
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Callable
 
 from .common import (
     EXIT_NOT_FOUND,
@@ -85,12 +85,24 @@ def load_or_create_token(explicit: str | None = None) -> str:
     return token
 
 
+def build_web_url(host: str, port: int, token: str | None = None) -> str:
+    display = (host or "127.0.0.1").strip()
+    if display in ("0.0.0.0", "::", ""):
+        display = "127.0.0.1"
+    if ":" in display and not display.startswith("["):
+        display = f"[{display}]"
+    url = f"http://{display}:{int(port)}/"
+    if token:
+        url += f"?token={token}"
+    return url
+
+
 def rpc(method: str, params: dict[str, Any] | None = None, timeout: float | None = 60.0) -> Any:
     """Call one FreeHive service RPC from a request thread."""
     from .cli import ServiceUnavailable, rpc_call
 
     try:
-        return asyncio.run(rpc_call(method, params or {}, timeout=timeout))
+        return asyncio.run(rpc_call(method, params or {}, timeout=timeout, ensure=False))
     except RpcError as exc:
         status = 500
         if exc.exit_code == EXIT_NOT_FOUND or exc.kind == "not_found":
@@ -115,7 +127,7 @@ def rpc(method: str, params: dict[str, Any] | None = None, timeout: float | None
             status = 504
         elif exc.kind in ("delegate_failed", "no_provider", "needs_key", "provider_disabled"):
             status = 502
-        elif exc.kind == "keychain_error":
+        elif exc.kind == "keystore_error":
             status = 503
         raise ApiError(status, exc.message, exc.data, exc.kind) from exc
     except ServiceUnavailable as exc:
@@ -155,22 +167,19 @@ class WebServer:
         port: int = 8787,
         token: str | None = None,
         verbose: bool = False,
+        restart_handler: Callable[[], Any] | None = None,
     ) -> None:
         self.host = (host or "127.0.0.1").strip()
         self.token = load_or_create_token(token)
         self.verbose = bool(verbose)
+        self.restart_handler = restart_handler
         handler = make_handler(self)
         self.httpd = ThreadingHTTPServer((self.host, int(port)), handler)
         self.httpd.daemon_threads = True
         self.port = int(self.httpd.server_address[1])
 
     def url(self) -> str:
-        display = self.host
-        if display in ("0.0.0.0", "::", ""):
-            display = "127.0.0.1"
-        if ":" in display and not display.startswith("["):
-            display = f"[{display}]"
-        return f"http://{display}:{self.port}/?token={self.token}"
+        return build_web_url(self.host, self.port, self.token)
 
     def serve_forever(self) -> None:
         self.httpd.serve_forever(poll_interval=0.2)
@@ -267,6 +276,13 @@ def handle_get(app: WebServer, segs: list[str], query: dict[str, list[str]]) -> 
         return {"run": run_data, "events": events, "result": result}
     if segs == ["api", "settings"]:
         return rpc("settings.get", {})
+    if segs == ["api", "notifications"]:
+        params: dict[str, Any] = {}
+        if query.get("limit"):
+            params["limit"] = query["limit"][0]
+        if (query.get("unread") or ["0"])[0] in ("1", "true", "yes"):
+            params["unread"] = True
+        return rpc("notification.list", params)
     if segs == ["api", "projects"]:
         return rpc("project.list", {})
     if segs in (["api", "projects", "folders"], ["api", "folders"]):
@@ -274,6 +290,8 @@ def handle_get(app: WebServer, segs: list[str], query: dict[str, list[str]]) -> 
         if query.get("path"):
             folder_params["path"] = query["path"][0]
         return rpc("project.folders", folder_params)
+    if len(segs) == 4 and segs[:2] == ["api", "projects"] and segs[3] == "plans":
+        return rpc("project.plans", {"project": segs[2]})
     if len(segs) == 3 and segs[:2] == ["api", "projects"]:
         return rpc("project.get", {"name": segs[2]})
     if segs == ["api", "instances"]:
@@ -282,7 +300,12 @@ def handle_get(app: WebServer, segs: list[str], query: dict[str, list[str]]) -> 
         return rpc("schedule.list", {})
     if segs == ["api", "approvals"]:
         overview = rpc("status.get", {})
-        return {"approvals": overview.get("pending_approvals") or []}
+        service = overview.get("service") if isinstance(overview.get("service"), dict) else {}
+        config = service.get("config") if isinstance(service.get("config"), dict) else {}
+        return {
+            "approvals": overview.get("pending_approvals") or [],
+            "always_approve": bool(config.get("always_approve")),
+        }
     if segs == ["api", "providers"]:
         return rpc("providers.list", {})
     if segs == ["api", "auth"]:
@@ -321,10 +344,40 @@ def handle_get(app: WebServer, segs: list[str], query: dict[str, list[str]]) -> 
 
 
 def handle_post(app: WebServer, segs: list[str], body: dict[str, Any]) -> Any:
+    if segs == ["api", "service", "restart"]:
+        if app.restart_handler is not None:
+            try:
+                result = app.restart_handler()
+            except Exception as exc:
+                raise ApiError(
+                    503, str(exc) or "could not restart the service", kind="service_unavailable"
+                ) from exc
+            return result if isinstance(result, dict) else {"restarting": True}
+        from .cli import ServiceUnavailable, restart_service_daemon
+
+        try:
+            info = asyncio.run(restart_service_daemon())
+        except ServiceUnavailable as exc:
+            raise ApiError(503, str(exc), kind="service_unavailable") from exc
+        return {"restarted": True, "service": info}
     if segs == ["api", "settings"] or (
         len(segs) == 3 and segs[:2] == ["api", "settings"] and segs[2] == "update"
     ):
         return rpc("settings.update", dict(body))
+    if segs == ["api", "notifications", "read"] or (
+        len(segs) == 4 and segs[:2] == ["api", "notifications"] and segs[3] == "read"
+    ):
+        if len(segs) == 4:
+            params = {"id": segs[2]}
+        elif body.get("all"):
+            return rpc("notification.read_all", {})
+        else:
+            params = {"id": _require(body, "id")}
+        return rpc("notification.read", params)
+    if segs == ["api", "notifications", "read-all"]:
+        return rpc("notification.read_all", {})
+    if segs == ["api", "notifications", "clear"]:
+        return rpc("notification.clear", {})
     if segs == ["api", "projects"]:
         params = _optional(
             body,
@@ -344,7 +397,26 @@ def handle_post(app: WebServer, segs: list[str], body: dict[str, Any]) -> Any:
         params["name"] = _require(body, "name")
         return rpc("project.agent.add", params)
     if len(segs) == 4 and segs[:2] == ["api", "projects"] and segs[3] == "plan":
-        return rpc("project.plan", {"project": segs[2], "goal": _require(body, "goal")})
+        params = {"project": segs[2]}
+        if body.get("goal") is not None:
+            params["goal"] = body["goal"]
+        if body.get("plan_path") is not None:
+            params["plan_path"] = body["plan_path"]
+        return rpc("project.plan", params)
+    if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "plan" and segs[4] == "cancel":
+        return rpc("project.plan.cancel", {"project": segs[2]})
+    if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "tasks" and segs[4] == "restart":
+        params = {"project": segs[2]}
+        task = body.get("task") if body.get("task") is not None else body.get("task_id")
+        if task is not None:
+            params["task"] = task
+        for key in ("dependents", "include_dependents", "failed", "all"):
+            if body.get(key) is not None:
+                params[key] = body[key]
+        return rpc("project.task.restart", params)
+    if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "tasks" and segs[4] == "cancel":
+        params = {"project": segs[2], "task": _require(body, "task")}
+        return rpc("project.task.cancel", params)
     if len(segs) == 4 and segs[:2] == ["api", "projects"] and segs[3] == "terminal":
         params = {"project": segs[2]}
         for key in ("rows", "cols"):
@@ -430,6 +502,8 @@ def handle_post(app: WebServer, segs: list[str], body: dict[str, Any]) -> Any:
 
 
 def handle_delete(app: WebServer, segs: list[str]) -> Any:
+    if segs == ["api", "notifications"]:
+        return rpc("notification.clear", {})
     if len(segs) == 3 and segs[:2] == ["api", "projects"]:
         return rpc("project.remove", {"name": segs[2]})
     if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "agents":

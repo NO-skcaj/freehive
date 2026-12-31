@@ -26,9 +26,13 @@ from . import keychain
 from .agents import (
     AGENT_CREDENTIALS,
     AGENT_IDS,
+    AGENTIC_PROVIDERS,
     CLI_AGENT_IDS,
     NON_FREEHIVE_AGENTS,
     agent_credential,
+    agentic_provider,
+    agentic_provider_available,
+    is_agentic_provider,
 )
 from .common import (
     CLI_NAME,
@@ -247,6 +251,71 @@ async def _restart_stale_service() -> None:
     start_service_daemon()
     if not await wait_service_up(8.0):
         raise ServiceUnavailable(f"service unavailable: could not start {DAEMON_NAME} (see {log_path()})")
+
+
+def spawn_service_restart(delay: float = 0.35) -> None:
+    """Start a detached helper that restarts the service after a short delay."""
+    pkg_parent = str(Path(__file__).resolve().parent.parent)
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = pkg_parent + ((os.pathsep + existing) if existing else "")
+    env["FH_SERVICE_RESTART_DELAY"] = str(max(0.0, float(delay)))
+    try:
+        subprocess.Popen(
+            [sys.executable, "-m", "freehive.cli", "service", "restart", "--json"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        raise ServiceUnavailable(f"could not schedule the service restart: {exc}") from exc
+
+
+async def restart_service_daemon() -> dict[str, Any]:
+    """Stop the running service (if any), start a fresh one, and return its status."""
+    delay_raw = os.environ.pop("FH_SERVICE_RESTART_DELAY", None)
+    if delay_raw:
+        try:
+            delay = min(max(float(delay_raw), 0.0), 5.0)
+        except ValueError:
+            delay = 0.0
+        if delay:
+            await asyncio.sleep(delay)
+    was_running = await is_service_up()
+    if was_running:
+        stopped = await _stop_service_daemon()
+        if not stopped:
+            raise ServiceUnavailable("service unavailable: could not stop the service")
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            try:
+                pid = int(pid_path().read_text().strip())
+            except Exception:
+                break
+            try:
+                os.kill(pid, 0)
+            except (ProcessLookupError, PermissionError):
+                break
+            await asyncio.sleep(0.05)
+    start_service_daemon()
+    up = await wait_service_up(8.0)
+    if not up:
+        await asyncio.sleep(0.3)
+        start_service_daemon()
+        up = await wait_service_up(8.0)
+    if not up:
+        raise ServiceUnavailable(f"service unavailable: could not start {DAEMON_NAME} (see {log_path()})")
+    try:
+        info = await rpc_call("service.status", ensure=False)
+    except Exception as exc:
+        raise ServiceUnavailable(f"service unavailable: {exc}") from exc
+    out = dict(info)
+    out["restarted"] = True
+    out["was_running"] = was_running
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +585,14 @@ def format_instance_status(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_web_status(info: dict[str, Any]) -> str:
+    web = info.get("web") if isinstance(info.get("web"), dict) else {}
+    if web.get("running"):
+        return f"web:     {web.get('url') or ''}".rstrip()
+    error = web.get("error")
+    return "web:     not running" + (f" ({error})" if error else "")
+
+
 def format_service_status(info: dict[str, Any]) -> str:
     cfg = info.get("config") or {}
     lines = [
@@ -524,6 +601,7 @@ def format_service_status(info: dict[str, Any]) -> str:
         f"socket:  {info.get('socket')}",
         f"data:    {info.get('data_dir')}",
         f"backend: {info.get('backend')}",
+        _format_web_status(info),
         f"config:  default_provider={cfg.get('default_provider') or 'auto'} "
         f"max_concurrent={cfg.get('max_concurrent')} "
         f"run_timeout={format_duration(cfg.get('run_timeout'))} "
@@ -538,8 +616,8 @@ def format_service_status(info: dict[str, Any]) -> str:
 
 def credential_label(provider: dict[str, Any]) -> str:
     source = provider.get("credential_source")
-    if source == "keychain":
-        return "keychain"
+    if source == "keystore":
+        return "keystore"
     if source == "environment":
         return "environment"
     if provider.get("keyless"):
@@ -559,7 +637,7 @@ def format_providers_human(res: dict[str, Any]) -> str:
                 str(p.get("status")),
                 credential_label(p),
                 str(p.get("default_model") or "-"),
-                str(p.get("base_url")),
+                str(p.get("base_url") or "-"),
             )
         )
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
@@ -1532,33 +1610,21 @@ async def cmd_tui_chat(args: argparse.Namespace, json_mode: bool) -> int:
 
 
 async def cmd_web(args: argparse.Namespace, json_mode: bool) -> int:
-    from .web import WebServer
+    from .web import build_web_url, load_or_create_token
 
-    host = args.host or os.environ.get("FH_WEB_HOST") or "127.0.0.1"
-    if args.port is not None:
-        port = int(args.port)
-    else:
-        try:
-            port = int(os.environ.get("FH_WEB_PORT") or 8787)
-        except ValueError:
-            port = 8787
-    token = args.token or os.environ.get("FH_WEB_TOKEN") or None
-    try:
-        server = WebServer(host=host, port=port, token=token, verbose=args.verbose)
-    except OSError as exc:
-        raise RpcError(f"could not start the web server on {host}:{port}: {exc}", EXIT_ERROR, "web_error") from exc
-    url = server.url()
+    info = await rpc_call("service.status")
+    web = info.get("web") if isinstance(info.get("web"), dict) else {}
+    if not web.get("running"):
+        message = web.get("error") or "the web dashboard is not running in the service"
+        raise RpcError(message, EXIT_ERROR, "web_error")
+    host = str(web.get("host") or "127.0.0.1")
+    port = int(web.get("port") or 0)
+    token = load_or_create_token(None)
+    url = build_web_url(host, port, token)
     if json_mode:
-        emit_json({"url": url, "host": server.host, "port": server.port, "token": server.token})
+        emit_json({"url": url, "host": host, "port": port, "token": token, "running": True})
     else:
         human(f"FreeHive web dashboard: {url}")
-        human("Press Ctrl+C to stop.")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.shutdown()
     return EXIT_OK
 
 
@@ -1613,6 +1679,16 @@ async def cmd_service_stop(args: argparse.Namespace, json_mode: bool) -> int:
     return EXIT_OK if stopped else EXIT_UNAVAILABLE
 
 
+async def cmd_service_restart(args: argparse.Namespace, json_mode: bool) -> int:
+    info = await restart_service_daemon()
+    if json_mode:
+        emit_json(info)
+    else:
+        human(format_service_status(info))
+        human("service: restarted")
+    return EXIT_OK
+
+
 # -- auth (local, no service needed) --------------------------------------
 
 
@@ -1639,12 +1715,14 @@ def _require_known_provider(registry: ProviderRegistry, provider_id: str) -> dic
 
 
 def _store_label() -> str:
-    return "local keystore" if keychain.stored_source() == "keystore" else "system keychain"
+    return "local keystore"
 
 
 def cmd_auth_set(args: argparse.Namespace, json_mode: bool) -> int:
     registry = _local_registry()
     provider_id = str(args.provider).strip().lower()
+    if is_agentic_provider(provider_id):
+        raise UsageError(f"provider '{provider_id}' is keyless and does not use an API key")
     p, meta = _require_auth_target(registry, provider_id)
     label = p["label"] if p is not None else str((meta or {}).get("label") or provider_id)
     raw_name = getattr(args, "name", None)
@@ -1671,7 +1749,7 @@ def cmd_auth_set(args: argparse.Namespace, json_mode: bool) -> int:
     try:
         keychain.set_key(provider_id, key, account)
     except keychain.KeychainError as exc:
-        raise RpcError(str(exc), EXIT_ERROR, "keychain_error") from exc
+        raise RpcError(str(exc), EXIT_ERROR, "keystore_error") from exc
     out = {"provider": provider_id, "stored": True, "source": keychain.stored_source()}
     if name_given:
         out["name"] = account
@@ -1693,6 +1771,23 @@ def cmd_auth_set(args: argparse.Namespace, json_mode: bool) -> int:
 
 def _auth_status_item(registry: ProviderRegistry, provider_id: str) -> dict[str, Any]:
     p = registry.get(provider_id)
+    if p is None and is_agentic_provider(provider_id):
+        meta = agentic_provider(provider_id) or {}
+        available = agentic_provider_available(provider_id)
+        return {
+            "provider": provider_id,
+            "label": meta.get("label") or provider_id,
+            "kind": "agentic",
+            "configured": True,
+            "source": None,
+            "key_count": 0,
+            "accounts": [],
+            "keyless": True,
+            "env_vars": [],
+            "status": "ready" if available else "unavailable",
+            "key_url": None,
+            "notes": meta.get("notes") or "",
+        }
     if p is None:
         meta = agent_credential(provider_id)
         assert meta is not None
@@ -1742,10 +1837,11 @@ def cmd_auth_status(args: argparse.Namespace, json_mode: bool) -> int:
     registry = _local_registry()
     if args.provider:
         provider_id = str(args.provider).strip().lower()
-        _require_auth_target(registry, provider_id)
+        if not is_agentic_provider(provider_id):
+            _require_auth_target(registry, provider_id)
         ids = [provider_id]
     else:
-        ids = registry.ordered_ids() + list(AGENT_CREDENTIALS)
+        ids = registry.ordered_ids() + list(AGENTIC_PROVIDERS) + list(AGENT_CREDENTIALS)
     items = [_auth_status_item(registry, pid) for pid in ids]
     if json_mode:
         emit_json({"providers": items})
@@ -1753,8 +1849,8 @@ def cmd_auth_status(args: argparse.Namespace, json_mode: bool) -> int:
     for item in items:
         provider_id = item["provider"]
         names = [a["name"] for a in (item.get("accounts") or [])]
-        if item["source"] in ("keychain", "keystore"):
-            source_label = "local keystore" if item["source"] == "keystore" else "system keychain"
+        if item["source"] == "keystore":
+            source_label = "local keystore"
             if len(names) > 1:
                 text = f"configured ({len(names)} keys: {', '.join(names)}; {source_label})"
             elif names and names[0] != "default":
@@ -1763,6 +1859,10 @@ def cmd_auth_status(args: argparse.Namespace, json_mode: bool) -> int:
                 text = f"configured ({source_label})"
         elif item["source"] == "environment":
             text = "configured (environment)"
+        elif item.get("kind") == "agentic":
+            text = "agentic provider (keyless, no key required)"
+            if item.get("status") == "unavailable":
+                text = "agentic provider (keyless; Freebuff CLI not found)"
         elif item["keyless"]:
             text = "keyless (no key required)"
         else:
@@ -1777,6 +1877,8 @@ def cmd_auth_status(args: argparse.Namespace, json_mode: bool) -> int:
 def cmd_auth_remove(args: argparse.Namespace, json_mode: bool) -> int:
     registry = _local_registry()
     provider_id = str(args.provider).strip().lower()
+    if is_agentic_provider(provider_id):
+        raise UsageError(f"provider '{provider_id}' is keyless and does not use an API key")
     _require_auth_target(registry, provider_id)
     raw_name = getattr(args, "name", None)
     name_given = bool(isinstance(raw_name, str) and raw_name.strip())
@@ -1819,7 +1921,8 @@ def guide_data() -> dict[str, Any]:
         "version": VERSION,
         "purpose": "Aggregate free-tier OpenAI-compatible LLM APIs and expose them as subagents for AI agents.",
         "concepts": {
-            "provider": "A free LLM API endpoint. Built-ins: kilo, groq, cerebras, zai, commandcode, qwen-portal, qwencloud, openrouter, stencil, venice, gemini, cohere, nvidia, sambanova, ollama, freebuff. Custom providers come from the FreeHive config. API keys are managed with fh auth or the web dashboard (fh web).",
+            "provider": "A free LLM API endpoint or a keyless agentic provider. Built-ins: kilo, groq, cerebras, zai, commandcode, qwen-portal, qwencloud, openrouter, stencil, venice, gemini, cohere, nvidia, sambanova, ollama, freebuff, and freebuff-tui (agentic, installed Freebuff TUI, no key). Custom providers come from the FreeHive config. API keys are managed with fh auth or the web dashboard (fh web).",
+            "agentic_provider": "A keyless installed agent exposed as a provider. Freebuff TUI (freebuff-tui) is the built-in agentic provider: it uses its own Freebuff login, needs no API key, and runs through fh run, fh send or fh delegate with --provider freebuff-tui or --agent freebuff-tui.",
             "target": "One provider plus model. Use it directly or as a subagent.",
             "delegate": "One-shot blocking subagent call. Returns the answer directly. No workspace tools.",
             "run": "Background coding-agent run in a workspace instance. Queues work and returns IDs. The agent can call other free providers with its nested subagent tool.",
@@ -1865,10 +1968,10 @@ def guide_data() -> dict[str, Any]:
             {"command": f"{CLI_NAME} cancel <run>", "purpose": "Stop a queued or active run."},
             {"command": f"{CLI_NAME} schedule add <instance> [prompt] --at <time> [--provider P] [--model M]", "purpose": "Queue a later run."},
             {"command": f"{CLI_NAME} schedule list | remove <id>", "purpose": "Manage schedules."},
-            {"command": f"{CLI_NAME} service start | stop | status", "purpose": "Control the local background service."},
+            {"command": f"{CLI_NAME} service start | stop | restart | status", "purpose": "Control the local background service (and its web dashboard)."},
             {"command": f"{CLI_NAME} tui list | start <dir> [--name N] [--rows R] [--cols C] | view <id> | send <id> [text] [--enter] | key <id> <key...> | resize <id> --rows R --cols C | chat <id> | stop <id>", "purpose": "View and control live Freebuff TUI sessions. They also appear in the web dashboard."},
-            {"command": f"{CLI_NAME} web [--host HOST] [--port PORT] [--token TOKEN]", "purpose": "Run the local web dashboard and JSON API to view and manage all agents, approvals, provider limits, API keys and Freebuff TUI sessions."},
-            {"command": f"{CLI_NAME} auth set --provider <id> [--name NAME]", "purpose": "Store a provider or agent API key in the system keychain or local keystore (reads stdin). Use --name to add an extra account key for a provider; all accounts rotate automatically."},
+            {"command": f"{CLI_NAME} web", "purpose": "Print the URL of the local web dashboard and JSON API run by the service to view and manage all agents, approvals, provider limits, API keys and Freebuff TUI sessions."},
+            {"command": f"{CLI_NAME} auth set --provider <id> [--name NAME]", "purpose": "Store a provider or agent API key in the local keystore (reads stdin). Use --name to add an extra account key for a provider; all accounts rotate automatically."},
             {"command": f"{CLI_NAME} auth status [--provider <id>]", "purpose": "Show credential configuration, accounts and sources without revealing keys."},
             {"command": f"{CLI_NAME} auth remove --provider <id> [--name NAME]", "purpose": "Remove one named account key, or all keys for a provider/agent credential from the credential store."},
             {"command": f"{CLI_NAME} usage [--provider P]", "purpose": "Show local routing and delegation statistics."},
@@ -2083,6 +2186,7 @@ def build_parser() -> Parser:
     sub_s.required = True
     sub_s.add_parser("start", help="Start the service")
     sub_s.add_parser("stop", help="Stop the service")
+    sub_s.add_parser("restart", help="Restart the service and its web dashboard")
     sub_s.add_parser("status", help="Show service status")
 
     # schedule
@@ -2128,22 +2232,18 @@ def build_parser() -> Parser:
     p.add_argument("id", help="TUI session ID")
 
     # web
-    p_web = sub.add_parser("web", help="Run the local web dashboard and JSON API")
-    p_web.add_argument("--host", help="Bind address (default: 127.0.0.1 or FH_WEB_HOST)")
-    p_web.add_argument("--port", type=int, help="Port (default: 8787 or FH_WEB_PORT)")
-    p_web.add_argument("--token", help="Access token (default: FH_WEB_TOKEN or the saved data-dir web.token)")
-    p_web.add_argument("--verbose", action="store_true", help="Log each HTTP request")
+    sub.add_parser("web", help="Show the URL of the local web dashboard run by the service")
 
     # auth
-    p_auth = sub.add_parser("auth", help="Manage provider API keys in the system keychain")
+    p_auth = sub.add_parser("auth", help="Manage provider API keys in the local keystore")
     sub_a = p_auth.add_subparsers(dest="auth_command", metavar="<action>")
     sub_a.required = True
-    p = sub_a.add_parser("set", help="Store a provider API key in the system keychain (reads stdin)")
+    p = sub_a.add_parser("set", help="Store a provider API key in the local keystore (reads stdin)")
     p.add_argument("--provider", required=True, help="Provider id, e.g. openrouter, groq, freebuff")
     p.add_argument("--name", help="Account name for an extra key (default: replace the default key)")
     p = sub_a.add_parser("status", help="Show whether provider credentials are configured (no key values)")
     p.add_argument("--provider", help="Show only one provider")
-    p = sub_a.add_parser("remove", help="Remove a provider API key from the system keychain")
+    p = sub_a.add_parser("remove", help="Remove a provider API key from the local keystore")
     p.add_argument("--provider", required=True, help="Provider id")
     p.add_argument("--name", help="Remove only this named account (default: remove all keys for the provider)")
 
@@ -2216,6 +2316,8 @@ async def run_command(args: argparse.Namespace, json_mode: bool) -> int:
             return await cmd_service_start(args, json_mode)
         if action == "stop":
             return await cmd_service_stop(args, json_mode)
+        if action == "restart":
+            return await cmd_service_restart(args, json_mode)
         if action == "status":
             return await cmd_service_status(args, json_mode)
     elif cmd == "auth":

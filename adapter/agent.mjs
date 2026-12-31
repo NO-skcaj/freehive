@@ -14,7 +14,8 @@
 //
 // For provider "auto", the adapter can fail over to the next target on model
 // call errors before any user-visible failure. Conversation state for follow-up
-// runs is stored as plain chat messages.
+// runs is stored as plain chat messages. With saveOnFailure, a failed run also
+// saves its partial conversation so a retry can continue from it.
 
 import readline from "node:readline";
 import path from "node:path";
@@ -1229,11 +1230,16 @@ async function handleStart(msg) {
   let error = null;
   let stateWritten = false;
   const changedFiles = [];
+  let messages = null;
 
   try {
     const history = await loadHistory(cfg.stateIn);
-    const messages = [
-      { role: "system", content: buildSystemPrompt() },
+    const extraSystem = typeof cfg.system === "string" ? cfg.system.trim() : "";
+    const systemPrompt = extraSystem
+      ? `${buildSystemPrompt()}\n\n${extraSystem}`
+      : buildSystemPrompt();
+    messages = [
+      { role: "system", content: systemPrompt },
       ...history,
       { role: "user", content: String(cfg.prompt ?? "") },
     ];
@@ -1316,6 +1322,30 @@ async function handleStart(msg) {
       error = caught?.message || String(caught);
       answer = "";
       emitEvent({ type: "error", message: error });
+    }
+  }
+
+  if (
+    status === "failed" &&
+    cfg.saveOnFailure &&
+    cfg.stateOut &&
+    Array.isArray(messages)
+  ) {
+    try {
+      const trimmed = trimHistory(messages.filter((m) => m.role !== "system"));
+      if (trimmed.length > 0) {
+        const finalTarget = currentTarget();
+        const saved = {
+          version: 1,
+          provider: finalTarget?.provider || null,
+          model: finalTarget?.model || null,
+          messages: trimmed,
+        };
+        await fsp.writeFile(cfg.stateOut, JSON.stringify(saved), { mode: 0o600 });
+        stateWritten = true;
+      }
+    } catch {
+      // Keep the original failure if the partial context cannot be saved.
     }
   }
 

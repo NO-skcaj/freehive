@@ -9,7 +9,7 @@ from typing import Any, Iterable
 
 from .common import ACTIVE_STATUSES, QUEUED, iso_time
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -127,6 +127,20 @@ CREATE TABLE IF NOT EXISTS project_agents (
     created_at REAL NOT NULL,
     PRIMARY KEY (project, name)
 );
+
+CREATE TABLE IF NOT EXISTS notifications (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    level TEXT NOT NULL DEFAULT 'info',
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    route TEXT,
+    ref TEXT,
+    created_at REAL NOT NULL,
+    read_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_read ON notifications(read_at, seq);
 """
 
 RUN_UPDATABLE = {
@@ -609,8 +623,8 @@ class Database:
         cur = self._execute("DELETE FROM projects WHERE name = ?", (name,))
         return cur.rowcount > 0
 
-    def fail_running_plans(self, now: float, error: str) -> int:
-        count = 0
+    def fail_running_plans(self, now: float, error: str) -> list[str]:
+        failed: list[str] = []
         for row in self.list_projects():
             plan: Any = None
             if row.get("plan"):
@@ -623,8 +637,8 @@ class Database:
                 plan["error"] = error
                 plan["finished_at"] = iso_time(now)
                 self.set_project_plan(row["name"], plan, now)
-                count += 1
-        return count
+                failed.append(row["name"])
+        return failed
 
     def list_project_agents(self, project: str) -> list[dict[str, Any]]:
         return self._fetchall(
@@ -663,6 +677,77 @@ class Database:
             (project, name),
         )
         return cur.rowcount > 0
+
+    # -- notifications -----------------------------------------------------
+
+    def create_notification(
+        self,
+        notification_id: str,
+        kind: str,
+        level: str,
+        title: str,
+        body: str,
+        route: str | None,
+        ref: str | None,
+        now: float,
+        *,
+        keep: int = 500,
+    ) -> dict[str, Any] | None:
+        self._execute(
+            """
+            INSERT INTO notifications(id, kind, level, title, body, route, ref, created_at, read_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            """,
+            (notification_id, kind, level, title, body, route, ref, now),
+        )
+        self._execute(
+            "DELETE FROM notifications WHERE seq NOT IN "
+            "(SELECT seq FROM notifications ORDER BY seq DESC LIMIT ?)",
+            (max(1, int(keep)),),
+        )
+        return self.get_notification(notification_id)
+
+    def get_notification(self, notification_id: str) -> dict[str, Any] | None:
+        return self._fetchone("SELECT * FROM notifications WHERE id = ?", (notification_id,))
+
+    def list_notifications(self, limit: int = 100, *, unread_only: bool = False) -> list[dict[str, Any]]:
+        try:
+            limit_i = max(1, min(500, int(limit)))
+        except (TypeError, ValueError):
+            limit_i = 100
+        where = "WHERE read_at IS NULL " if unread_only else ""
+        return self._fetchall(
+            f"SELECT * FROM notifications {where}ORDER BY seq DESC LIMIT ?",
+            (limit_i,),
+        )
+
+    def notification_count(self) -> int:
+        row = self._fetchone("SELECT COUNT(*) AS n FROM notifications")
+        return int(row["n"]) if row else 0
+
+    def unread_notification_count(self) -> int:
+        row = self._fetchone("SELECT COUNT(*) AS n FROM notifications WHERE read_at IS NULL")
+        return int(row["n"]) if row else 0
+
+    def mark_notification_read(self, notification_id: str, now: float) -> dict[str, Any] | None:
+        row = self.get_notification(notification_id)
+        if row is None:
+            return None
+        if row.get("read_at") is None:
+            self._execute(
+                "UPDATE notifications SET read_at = ? WHERE id = ? AND read_at IS NULL",
+                (now, notification_id),
+            )
+            row = self.get_notification(notification_id) or row
+        return row
+
+    def mark_all_notifications_read(self, now: float) -> int:
+        cur = self._execute("UPDATE notifications SET read_at = ? WHERE read_at IS NULL", (now,))
+        return cur.rowcount
+
+    def clear_notifications(self) -> int:
+        cur = self._execute("DELETE FROM notifications")
+        return cur.rowcount
 
     # -- recovery ----------------------------------------------------------
 

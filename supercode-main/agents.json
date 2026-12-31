@@ -1,0 +1,59 @@
+[
+  {
+    "id": "omp",
+    "label": "Oh My Pi",
+    "cmd": "omp",
+    "args": [],
+    "hint": "curl -fsSL https://omp.sh/install | sh"
+  },
+  {
+    "id": "freebuff",
+    "label": "Freebuff",
+    "cmd": "freebuff",
+    "args": [],
+    "hint": "npm i -g freebuff"
+  },
+  {
+    "id": "opencode",
+    "label": "OpenCode",
+    "cmd": "opencode",
+    "args": [],
+    "hint": "npm i -g opencode-ai"
+  },
+  {
+    "id": "freepi",
+    "label": "FreePi CLI",
+    "cmd": "npx",
+    "args": ["free-pi-cli@latest"],
+    "hint": "npx free-pi-cli@latest"
+  },
+  {
+    "id": "kilo",
+    "label": "Kilo Code",
+    "cmd": "kilo",
+    "args": [],
+    "hint": "npm i -g @kilocode/cli"
+  },
+  {
+    "id": "clixad",
+    "label": "Clixad",
+    "cmd": "clixad",
+    "args": [],
+    "hint": ""
+  },
+  {
+    "id": "openrouter",
+    "label": "OpenRouter",
+    "cmd": "pi",
+    "args": [],
+    "hint": "pi --provider openrouter"
+  },
+  {
+    "id": "shell",
+    "label": "Plain shell",
+    "cmd": "",
+    "args": [],
+    "hint": "",
+    "shell": true
+  }
+]

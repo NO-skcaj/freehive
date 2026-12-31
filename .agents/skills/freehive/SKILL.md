@@ -1,6 +1,6 @@
 ---
 name: freehive
-description: "Use the FreeHive `fh` CLI to aggregate free-tier LLM APIs and use them as subagents. Call `fh delegate` for one-shot text subagent work (roles: general, researcher, reviewer, coder, planner, critic, summarizer), inspect ready providers with `fh providers` and `fh subagents`, check model quotas and limits with `fh limits`, run background coding-agent tasks in a workspace with `fh run`, `fh wait`, approvals, `fh result` and `fh send`, and inspect sessions with `fh diagnostics`. Installed coding agents can be used directly: the Freebuff TUI (`--agent freebuff-tui`), `omp`, `amp` and `interpreter`; live Freebuff TUI sessions are controlled with `fh tui`. `fh web` serves a local dashboard and JSON API for all agents, approvals, limits, API key management and TUI sessions. Coding agents can call other free providers with a nested `subagent` tool."
+description: "Use the FreeHive `fh` CLI to aggregate free-tier LLM APIs and use them as subagents. Call `fh delegate` for one-shot text subagent work (roles: general, researcher, reviewer, coder, planner, critic, summarizer), inspect ready providers with `fh providers` and `fh subagents`, check model quotas and limits with `fh limits`, run background coding-agent tasks in a workspace with `fh run`, `fh wait`, approvals, `fh result` and `fh send`, and inspect sessions with `fh diagnostics`. Installed coding agents can be used directly: the Freebuff TUI (`--agent freebuff-tui`), `omp`, `amp` and `interpreter`; live Freebuff TUI sessions are controlled with `fh tui`. The background service runs a local dashboard and JSON API for all agents, approvals, limits, API key management and TUI sessions; `fh web` prints its URL. Coding agents can call other free providers with a nested `subagent` tool."
 compatibility: Requires Linux, Python 3.10+, Node.js 18+, and the FreeHive `fh` CLI on PATH (or ./bin/fh in the repository). Requires a local per-user background service and at least one ready free or local provider.
 metadata:
   version: "2.0"
@@ -242,7 +242,7 @@ fh wait run_1234abcd --json --timeout 280
 fh result run_1234abcd --json
 ```
 
-- Runs on a `freebuff-tui` instance open a real Freebuff TUI process in the
+-   Runs on a `freebuff-tui` instance or with `--provider freebuff-tui` open a real Freebuff TUI process in the
   workspace, wait for its prompt box, type the prompt, and read the completed
   answer from `~/.config/manicode/projects/<workspace>/chats/<timestamp>/`
   (`chat-messages.json`). Tool blocks become `tool_call` / `tool_result`
@@ -252,8 +252,15 @@ fh result run_1234abcd --json
 - `fh send` on a TUI session starts a new TUI process and includes earlier
   turns in the prompt context. `fh diagnostics <session>` reports
   `freebuff-tui` in `usage.by_provider` and counts saved turns in `state`.
-- `fh delegate --agent freebuff-tui [--cwd DIR] - --json` does a one-shot
-  subagent call through the TUI (temporary workspace unless `--cwd` is set).
+- Freebuff TUI is a keyless agentic provider (`id`/`model` `freebuff-tui`,
+  `kind: "agentic"`). `fh providers list`, `fh auth status`, `fh models
+  --provider freebuff-tui` and the web Providers tab show it as ready/keyless;
+  `fh auth set`/`remove --provider freebuff-tui` are rejected because it needs
+  no key. `fh delegate --agent freebuff-tui [--cwd DIR] - --json` does a
+  one-shot subagent call through the TUI (temporary workspace unless `--cwd` is
+  set). On a normal `freehive` instance, use `fh run <instance> --provider
+  freebuff-tui` (and `fh send` keeps that route); `instance create --provider
+  freebuff-tui` is also accepted.
 - Set `FH_FREEBUFF_BIN` if `freebuff` is not on PATH; set
   `FH_FREEBUFF_CONFIG_DIR` to relocate Freebuff's config directory. Freebuff
   must already be logged in.
@@ -270,8 +277,13 @@ fh tui chat tui_1234abcd --json
 fh tui stop tui_1234abcd --json
 ```
 
-- `fh tui start <dir>` launches the installed Freebuff TUI in a
-  pseudo-terminal owned by the service. `origin` is `cli` (or `web`).
+- `fh tui start <dir>` launches the installed Freebuff TUI owned by the
+  service. `origin` is `cli` (or `web`). If `tmux` is on PATH, the process
+  runs in a detached tmux session (`backend: "tmux"`, `tmux_session`);
+  otherwise it uses a service PTY (`backend: "pty"`). Set `FH_TMUX=0` to force
+  PTY. With tmux, a graceful service stop/restart keeps the session alive and
+  restores its screen and chat; `fh tui stop` closes it and kills the tmux
+  session.
 - `fh tui view <id>` prints the session and the current rendered screen text;
   `--json` includes `screen.text`, `screen.html`, `screen.cursor`, `cols`,
   `rows`, `revision` and `chat`.
@@ -316,33 +328,43 @@ fh delegate --agent interpreter [--cwd DIR] "Run a small Python task."
 ### Web dashboard and JSON API: `fh web`
 
 ```sh
-fh web                      # http://127.0.0.1:8787/?token=<token>
-fh web --host 127.0.0.1 --port 8790 --token mytoken
+fh web                      # prints http://127.0.0.1:8787/?token=<token>
+fh service restart          # restart the service and web dashboard
 ```
 
-- `fh web` runs a local web server (Python standard library only) that serves
+- The background service runs the local web server (Python standard library
+  only) in a background thread. `fh web` starts the service if needed and
+  prints the URL. The server serves
   a single-page dashboard and a JSON API covering overview, instances, runs,
   projects (create folders in the projects root, default `~/Documents`, or
-  choose existing folders inside it, plan and delegate with the default
-  FreeBuff orchestrator, manage project agents and open project shell
-  terminals), sessions, approvals, schedules, providers/limits, usage,
+  choose existing folders inside it, plan from an optional markdown plan file
+  or goal with the default FreeBuff orchestrator, parallel scoped tasks with
+  dependencies, manage project agents and open project shell terminals),
+  sessions, approvals, schedules, providers/limits, usage,
   delegation, settings (default projects root and global settings) and
   Freebuff TUI sessions (view screen, type text, send keys, resize, chat,
   close). It calls the FreeHive service over its Unix socket; no provider keys
   reach the browser.
-- Access requires a token: `--token`, `FH_WEB_TOKEN`, or the persistent
+- Access requires a token: `FH_WEB_TOKEN`, or the persistent
   `<data_dir>/web.token` (created mode `0600`). Open the printed URL, which
   includes `?token=...`; the page remembers it in browser storage. API clients
   send `X-FH-Token: <token>`, `Authorization: Bearer <token>`, or `?token=`.
   `GET /` and `GET /api/health` are public.
-- Defaults: host `127.0.0.1` (`FH_WEB_HOST`), port `8787` (`FH_WEB_PORT`).
-  Stop it with Ctrl+C; it is separate from the service and does not stop it.
+- Defaults: host `127.0.0.1` (`FH_WEB_HOST` or config `web_host`), port `8787`
+  (`FH_WEB_PORT` or config `web_port`). The web server stops and restarts with
+  the service (`fh service stop`, `fh service restart`, or the **Restart
+  service** button). Change host or port in the config file or environment,
+  then run `fh service restart`.
 - Key API routes:   `GET /api/overview`, `GET /api/instances`, `POST /api/instances`,
   `GET|POST /api/projects`, `GET /api/projects/folders?path=`,
   `GET|DELETE /api/projects/<name>`,
+  `GET /api/projects/<name>/plans`,
   `POST /api/projects/<name>/update|agents|plan|terminal`,
+  `POST /api/projects/<name>/tasks/restart|cancel`,
+  `POST /api/projects/<name>/plan/cancel`,
   `DELETE /api/projects/<name>/agents/<agent>`, `GET|POST /api/settings`,
-  `GET /api/runs`, `POST /api/runs`, `GET /api/runs/<id>`,
+  `GET /api/notifications`, `POST /api/notifications/<id>/read|read-all|clear`,
+  `DELETE /api/notifications`, `GET /api/runs`, `POST /api/runs`, `GET /api/runs/<id>`,
   `POST /api/runs/<id>/cancel`, `GET /api/sessions`,
   `GET /api/sessions/<id>`, `POST /api/sessions/<id>/send`, `POST /api/sessions/<id>/cancel`,
   `GET /api/approvals`, `POST /api/approvals/<id>/approve|deny`,
@@ -359,22 +381,49 @@ fh web --host 127.0.0.1 --port 8790 --token mytoken
   selected from the folder list. Its orchestrator defaults to FreeBuff
   (FreeBuff API with its strongest model when configured, otherwise the
   installed Freebuff TUI) and can be changed per project. Plan & delegate asks
-  the orchestrator for a JSON plan, then runs each task on the project agents
-  (or the auto free pool when none are added). Project agents are managed per
-  project, and the terminal button opens a shell in the project folder in the
-  shared TUI view.
+  the orchestrator for a JSON plan, adds project agents automatically for task
+  roles without a worker, and runs tasks with no task count or parallel limit
+  (only dependencies and overlapping write scopes wait). Each task shows its
+  project agent, agent type and provider/model while running and after it
+  finishes. A failed task is retried automatically with other ready providers
+  until at least 3 different providers have tried it (or every available
+  provider when fewer than 3 are ready), and each retry continues the prior
+  attempt with its context (saved conversation state or progress, changed
+  files, and last error) instead of restarting the work; it rotates providers
+  starting with the agent's configured provider (role-matched providers first,
+  the orchestrator provider last) and stops after 3 distinct providers fail.
+  If all tries fail, the plan stops with a fatal project error and sends a
+  notification. Tasks can
+  be restarted with their dependents or alone, cancelled, retried when
+  failed/skipped, restarted all at once, and a running plan can be stopped. Project agents can also be managed per project, and the terminal
+  button opens a shell in the project folder in the shared TUI view.
 - **Settings** are in the Settings tab: the default projects root folder
   (`projects_root`) and global settings (`max_concurrent`, `run_timeout`,
-  `approval_timeout`, `default_provider`, `provider_order`,
+  `approval_timeout`, `always_approve`, `default_provider`, `provider_order`,
   `delegate_timeout`, `delegate_concurrency`, `provider_timeout`) are saved to
-  the config file and applied live. `backend` needs a service restart.
+  the config file and applied live. Provider, model and provider-order fields
+  are dropdowns populated from the provider and model APIs: model choices
+  follow the selected provider or agent, and provider order uses a
+  multiple-choice list. The **Always approve** button in Settings and the
+  **Always auto-approve** button in the Approvals tab turn automatic approval
+  on or off (`always_approve`). The choice is saved in the config file and
+  persists across reloads and service restarts. `backend` needs a service
+  restart; the Service card has a **Restart service** button.
+- **Notifications**: the header bell shows unread notifications and recent
+  history. Notifications are created for finished runs (`run_succeeded`,
+  `run_failed`, `run_cancelled`, `run_interrupted`), approval requests and
+  expirations, project plan completion/failure, fatal project errors after 3
+  different providers fail a task, schedule failures, standalone TUI session exits and
+  required service restarts. The Settings tab has browser
+  notification permission, browser alert, pop-up alert and sound preferences
+  stored in the browser.
 - **API key management** is in the Providers tab: credential source, named
   accounts with per-account Remove buttons, `Get key` links (`key_url`), and
   Add/Replace/Remove-all buttons with a password field and an optional account
   name field for every provider, plus the `amp` agent token. `Save & test` also
   probes the provider's `/models` endpoint for each account. Keys are stored
-  server-side in the system keychain (or the `FH_KEYSTORE_FILE` local keystore)
-  and are never returned to the browser.
+  server-side in the local keystore file (`<data_dir>/keystore.json` or
+  `FH_KEYSTORE_FILE`) and are never returned to the browser.
 
 ## Parallelism and background runs
 
@@ -426,9 +475,10 @@ fh web --host 127.0.0.1 --port 8790 --token mytoken
   `exit_code`.
 - Never put secrets, tokens, or keys in prompts. Prompts are stored in the
   service database and shown in logs.
-- Do not run `fh service stop` unless the user asks. Stopping the service
-  marks active runs `interrupted`; they do not restart. Queued runs stay
-  queued.
+- Do not run `fh service stop` or `fh service restart` unless the user asks.
+  These commands also stop or restart the web dashboard.
+  Stopping or restarting the service marks active runs `interrupted`; they do
+  not restart. Queued runs stay queued.
 - Do not remove or change instances, schedules, providers, or credentials you
   did not create or the user did not ask you to change.
 - Approval policy: edits inside the workspace need no approval; every shell
@@ -516,8 +566,9 @@ approve or deny and start the wait loop again for the same `run_id`.
 | `fh tui resize <id> --rows R --cols C --json` | Resize the TUI terminal. |
 | `fh tui chat <id> --json` | Freebuff chat messages read from the TUI chat log. |
 | `fh tui stop <id> --json` | Close the TUI process (screen and chat stay visible). |
-| `fh web [--host HOST] [--port PORT] [--token TOKEN] --json` | Run the local web dashboard and JSON API (token-protected). |
-| `fh service status --json` | Service state, provider counts, TUI counts, and active config. |
+| `fh web --json` | Print the URL of the local web dashboard and JSON API run by the service (token-protected). |
+| `fh service status --json` | Service state, web dashboard state, provider counts, TUI counts, and active config. |
+| `fh service restart --json` | Restart the background service (and web dashboard) and return the new service state. |
 | `fh auth status --json` | Show provider credential status, named accounts and key counts without key values. |
 | `fh usage --json` | Local routing/delegation statistics and provider health. |
 | `fh limits --json` | Full provider/model usage limits and quotas. |

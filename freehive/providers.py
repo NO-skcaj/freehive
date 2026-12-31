@@ -1,7 +1,7 @@
 """Free-tier provider registry and OpenAI-compatible HTTP helpers for FreeHive.
 
 The registry merges built-in free providers with the user's ``providers``
-config. It resolves credentials (keychain first, environment fallback), model
+config. It resolves credentials (local keystore first, environment fallback), model
 IDs, and ordered routing candidates for ``--provider auto``.
 """
 
@@ -57,6 +57,11 @@ BUILTIN_ORDER = [
 ]
 MODEL_CACHE_SECONDS = 60.0
 MODEL_ERROR_CACHE_SECONDS = 10.0
+# Known-bad provider/model pairs that must never be routed, even if listed in
+# config or returned by a provider's /models endpoint.
+BLOCKED_PROVIDER_MODELS: dict[str, set[str]] = {
+    "commandcode": {"glyph-cluster:free"},
+}
 
 
 class ProviderError(RuntimeError):
@@ -185,8 +190,8 @@ def _builtin_providers() -> dict[str, dict[str, Any]]:
             "base_url": "https://api.commandcode.ai/provider/v1",
             "keyless": False,
             "api_key_env": ["COMMAND_CODE_API_KEY", "COMMANDCODE_API_KEY"],
-            "default_model": "glyph-cluster:free",
-            "models": ["glyph-cluster:free", "crux-alpha:free", "flint-v1.1:free"],
+            "default_model": "",
+            "models": [],
             "roles": ["general", "coder", "reviewer", "critic", "summarizer"],
             "enabled": True,
             "dynamic_models": False,
@@ -196,7 +201,7 @@ def _builtin_providers() -> dict[str, dict[str, Any]]:
             "flavor": "openai",
             "key_url": "https://commandcode.ai/studio/",
             "session_header": "CommandCode-Session-Id",
-            "notes": "Free :free models allow up to 1,000 requests/day each (December 2026). Requests include the required CommandCode-Session-Id header.",
+            "notes": "No built-in models: the provider's /models endpoint lists free models, but its chat endpoint returns HTTP 400 'not supported on this endpoint' for them (glyph-cluster:free is blocked). Add providers.commandcode.models in the config to opt in. Requests include the required CommandCode-Session-Id header.",
         },
         "qwen-portal": {
             "label": "Qwen Portal",
@@ -514,6 +519,11 @@ def _build_provider(pid: str, base: dict[str, Any] | None, override: dict[str, A
     else:
         envs = list(p.get("api_key_env") or [])
     p["models"] = dedupe([str(m).strip() for m in (p.get("models") or []) if str(m).strip()])
+    blocked_models = BLOCKED_PROVIDER_MODELS.get(pid, set())
+    if blocked_models:
+        p["models"] = [m for m in p["models"] if m not in blocked_models]
+        if str(p.get("default_model") or "").strip() in blocked_models:
+            p["default_model"] = ""
     p["api_key_env"] = dedupe(envs + [_default_env(pid)])
 
     base_url = str(p.get("base_url") or "").strip().rstrip("/")
@@ -682,7 +692,7 @@ def _http_json(
     url: str,
     headers: dict[str, str],
     body: dict[str, Any] | None,
-    timeout: float,
+    timeout: float | None,
     provider: str,
     model: str | None = None,
 ) -> tuple[int, Any, bytes]:
@@ -711,8 +721,13 @@ def _http_json(
         if not timed_out and "timed out" in str(reason).lower():
             timed_out = True
         if timed_out:
+            message = (
+                f"Provider '{provider}' timed out."
+                if timeout is None
+                else f"Provider '{provider}' timed out after {timeout:.1f}s."
+            )
             raise ModelCallError(
-                f"Provider '{provider}' timed out after {timeout:.1f}s.",
+                message,
                 kind="timeout",
                 provider=provider,
                 model=model,
@@ -941,7 +956,9 @@ def fetch_model_ids(p: dict[str, Any], api_key: str | None, timeout: float = 6.0
     return [entry["id"] for entry in fetch_model_catalog(p, api_key, timeout)]
 
 
-def chat_completion(target: dict[str, Any], messages: list[dict[str, str]], timeout: float = 120.0) -> dict[str, Any]:
+def chat_completion(
+    target: dict[str, Any], messages: list[dict[str, str]], timeout: float | None = 120.0
+) -> dict[str, Any]:
     """POST <base_url>/chat/completions and return the assistant text and usage."""
     pid = str(target["provider"])
     model = str(target["model"])
@@ -1426,6 +1443,13 @@ class ProviderRegistry:
         effective = creds or self._effective_accounts(provider_id, p)
         if model:
             resolved = p["aliases"].get(model, model)
+            if resolved in BLOCKED_PROVIDER_MODELS.get(provider_id, set()):
+                raise ProviderError(
+                    f"Model '{resolved}' is disabled for provider '{provider_id}'.",
+                    kind="model_not_found",
+                    exit_code=EXIT_USAGE,
+                    hint="Choose another model or provider.",
+                )
         else:
             resolved = self._resolve_model_for(provider_id, p, creds[0] if creds else {}, timeout=timeout)
         return [self._make_target(p, cred, resolved) for cred in effective]
@@ -1660,7 +1684,10 @@ class ProviderRegistry:
             started = time.time()
             try:
                 catalog, headers = _fetch_model_catalog_response(p, cred["key"], timeout=timeout)
-                models = [entry["id"] for entry in catalog]
+                if not p["dynamic_models"]:
+                    models = list(p["models"])
+                else:
+                    models = [entry["id"] for entry in catalog]
                 latency_ms = int(max(0.0, time.time() - started) * 1000)
                 account_result: dict[str, Any] = {
                     "name": account_name,

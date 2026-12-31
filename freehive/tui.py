@@ -35,7 +35,8 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from .common import dedupe, iso_time, new_id, preview
+from . import tmux as tmux_backend
+from .common import data_dir, dedupe, iso_time, new_id, preview
 
 DEFAULT_ROWS = 36
 DEFAULT_COLS = 110
@@ -274,6 +275,29 @@ class TerminalScreen:
         text = self._decoder.decode(data)
         for ch in text:
             self._feed_char(ch)
+
+    def load_text(self, text: str) -> None:
+        """Replace the grid with plain captured text (used by the tmux backend)."""
+        self.reset()
+        lines = str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        for row, line in enumerate(lines[: self.rows]):
+            col = 0
+            for ch in line:
+                if unicodedata.combining(ch):
+                    if col > 0:
+                        self.grid[row][col - 1].ch += ch
+                    continue
+                width = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+                if col + width > self.cols:
+                    break
+                cell = Cell(ch)
+                self.grid[row][col] = cell
+                if width == 2 and col + 1 < self.cols:
+                    self.grid[row][col + 1] = Cell("")
+                col += width
+        if lines:
+            self.r = min(self.rows - 1, len(lines) - 1)
+            self.c = min(self.cols - 1, len(lines[-1]))
 
     # -- internals ---------------------------------------------------------
 
@@ -751,7 +775,27 @@ def normalize_chat_message(msg: dict[str, Any]) -> dict[str, Any]:
             )
     content = msg.get("content")
     if role == "user":
-        text = str(content if content is not None else "".join(texts))
+        # Freebuff stores long prompts as text attachments with an empty
+        # ``content`` field. Merge content, input text blocks and attachments
+        # so prompt matching and chat views always see the full prompt.
+        parts: list[str] = []
+        candidates: list[str] = []
+        if content is not None:
+            candidates.append(str(content))
+        candidates.extend(texts)
+        attachments = msg.get("textAttachments")
+        if isinstance(attachments, list):
+            for item in attachments:
+                if isinstance(item, dict):
+                    value = item.get("content")
+                    if isinstance(value, str):
+                        candidates.append(value)
+                elif isinstance(item, str):
+                    candidates.append(item)
+        for value in candidates:
+            if value.strip() and value not in parts:
+                parts.append(value)
+        text = "\n\n".join(parts)
     else:
         text = "".join(texts).strip()
         if not text and isinstance(content, str):
@@ -832,6 +876,10 @@ class TuiSession:
         instance: str | None = None,
         meta: dict[str, Any] | None = None,
         log: Callable[..., None] | None = None,
+        on_exit: Callable[[dict[str, Any]], None] | None = None,
+        backend: str = "pty",
+        tmux_name: str | None = None,
+        created_at: float | None = None,
     ) -> None:
         self.id = session_id
         self.name = name
@@ -846,9 +894,13 @@ class TuiSession:
         self.instance = instance
         self.meta = dict(meta or {})
         self.log = log
+        self.on_exit = on_exit
+        self.backend = "tmux" if backend == "tmux" else "pty"
+        self.tmux_name = tmux_name or (f"fh_{session_id}" if self.backend == "tmux" else None)
+        self.close_requested = False
         self.screen = TerminalScreen(rows, cols)
         self.lock = threading.RLock()
-        self.created_at = time.time()
+        self.created_at = float(created_at) if created_at is not None else time.time()
         self.updated_at = self.created_at
         self.last_output_at: float | None = None
         self.revision = 0
@@ -858,16 +910,34 @@ class TuiSession:
         self.exit_code: int | None = None
         self.started = False
         self._reader: threading.Thread | None = None
+        self._monitor_thread: threading.Thread | None = None
+        self._monitor_stop = threading.Event()
+        self._tmux_last_text: str | None = None
+        self._exit_notified = False
         self._chat_before: set[str] = set()
         self._error: str | None = None
 
     # -- lifecycle ---------------------------------------------------------
+
+    def _child_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        _strip_provider_env(env)
+        env.setdefault("TERM", "xterm-256color")
+        env.setdefault("COLORTERM", "truecolor")
+        lang = env.get("LANG") or env.get("LC_ALL") or ""
+        if "UTF-8" not in lang.upper() and "UTF8" not in lang.upper():
+            env["LANG"] = "C.UTF-8"
+        env.update(self.extra_env)
+        return env
 
     def start(self) -> None:
         if self.started:
             raise RuntimeError("TUI session was already started")
         self.started = True
         self._chat_before = {path.name for path in list_chat_dirs(self.cwd)}
+        if self.backend == "tmux":
+            self._start_tmux()
+            return
         try:
             pid, fd = pty.fork()
         except OSError as exc:
@@ -876,14 +946,7 @@ class TuiSession:
         if pid == 0:  # child
             try:
                 os.chdir(self.cwd)
-                env = dict(os.environ)
-                _strip_provider_env(env)
-                env.setdefault("TERM", "xterm-256color")
-                env.setdefault("COLORTERM", "truecolor")
-                lang = env.get("LANG") or env.get("LC_ALL") or ""
-                if "UTF-8" not in lang.upper() and "UTF8" not in lang.upper():
-                    env["LANG"] = "C.UTF-8"
-                env.update(self.extra_env)
+                env = self._child_env()
                 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGPIPE):
                     with contextlib.suppress(Exception):
                         signal.signal(sig, signal.SIG_DFL)
@@ -901,6 +964,115 @@ class TuiSession:
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
         self._reader = threading.Thread(target=self._read_loop, name=f"fh-tui-{self.id}", daemon=True)
         self._reader.start()
+
+    def _start_tmux(self) -> None:
+        if not self.tmux_name:
+            self._error = "tmux session name is missing"
+            raise RuntimeError(self._error)
+        try:
+            tmux_backend.create_session(
+                self.tmux_name,
+                self.cwd,
+                self.argv,
+                self.rows,
+                self.cols,
+                env=self._child_env(),
+            )
+        except Exception as exc:
+            self._error = f"could not create tmux session: {exc}"
+            raise RuntimeError(self._error) from exc
+        self.alive = True
+        try:
+            pid = tmux_backend.pane_info(self.tmux_name).get("pid")
+            self.pid = int(pid) if isinstance(pid, int) else None
+        except Exception:
+            self.pid = None
+        initial_deadline = time.time() + 0.75
+        while time.time() < initial_deadline:
+            with contextlib.suppress(Exception):
+                self._capture_tmux(force=True)
+            if self._tmux_last_text and self._tmux_last_text.strip():
+                break
+            time.sleep(0.02)
+        self._monitor_stop.clear()
+        self._monitor_thread = threading.Thread(
+            target=self._tmux_loop, name=f"fh-tui-{self.id}-tmux", daemon=True
+        )
+        self._monitor_thread.start()
+
+    def _capture_tmux(self, force: bool = False) -> bool:
+        if not self.tmux_name:
+            return False
+        text = tmux_backend.capture(self.tmux_name)
+        if not force and text == self._tmux_last_text:
+            return False
+        self._tmux_last_text = text
+        with self.lock:
+            self.screen.load_text(text)
+            self.revision += 1
+            self.updated_at = time.time()
+            self.last_output_at = self.updated_at
+        return True
+
+    def _tmux_loop(self) -> None:
+        name = self.tmux_name
+        if not name:
+            return
+        while not self._monitor_stop.is_set():
+            missing = False
+            info: dict[str, Any] = {}
+            try:
+                info = tmux_backend.pane_info(name)
+                self._capture_tmux()
+            except Exception:
+                missing = True
+                info = {}
+            if missing or info.get("dead"):
+                with contextlib.suppress(Exception):
+                    self._capture_tmux(force=True)
+                code = info.get("status") if isinstance(info.get("status"), int) else None
+                signal_value = info.get("signal")
+                if code is None and isinstance(signal_value, int) and signal_value:
+                    code = -signal_value
+                with self.lock:
+                    self.alive = False
+                    self.exit_code = code
+                    self.updated_at = time.time()
+                self._fire_exit(code)
+                break
+            self._monitor_stop.wait(0.15)
+
+    def pause_monitor(self) -> None:
+        """Stop mirroring a tmux pane without killing its tmux session."""
+        self._monitor_stop.set()
+        monitor = self._monitor_thread
+        if monitor is not None and monitor.is_alive() and threading.current_thread() is not monitor:
+            monitor.join(timeout=0.8)
+
+    def _fire_exit(self, code: int | None) -> None:
+        with self.lock:
+            if self._exit_notified:
+                return
+            self._exit_notified = True
+        if self.log is not None:
+            with contextlib.suppress(Exception):
+                self.log.info("tui session %s exited with code %s", self.id, code)
+        if self.on_exit is not None:
+            with contextlib.suppress(Exception):
+                self.on_exit(
+                    {
+                        "id": self.id,
+                        "name": self.name,
+                        "cwd": self.cwd,
+                        "origin": self.origin,
+                        "run_id": self.run_id,
+                        "session_id": self.agent_session_id,
+                        "instance": self.instance,
+                        "exit_code": code,
+                        "close_requested": self.close_requested,
+                        "meta": dict(self.meta),
+                    }
+                )
 
     def _read_loop(self) -> None:
         fd = self.fd
@@ -944,9 +1116,7 @@ class TuiSession:
                 with contextlib.suppress(OSError, ValueError):
                     os.close(fd)
             self.fd = None
-            if self.log is not None:
-                with contextlib.suppress(Exception):
-                    self.log.info("tui session %s exited with code %s", self.id, code)
+            self._fire_exit(code)
 
     @property
     def exit_reason(self) -> str | None:
@@ -954,6 +1124,19 @@ class TuiSession:
             return self._error
 
     def write(self, data: str | bytes) -> None:
+        if self.backend == "tmux":
+            text = data.decode("utf-8", "replace") if isinstance(data, bytes) else str(data)
+            if not text:
+                return
+            name = self.tmux_name or ""
+            if text in ("\r", "\n"):
+                tmux_backend.send_key(name, "enter")
+            elif "\n" in text or "\r" in text:
+                tmux_backend.paste_text(name, text, bracketed=True)
+            else:
+                tmux_backend.send_literal(name, text)
+            self.updated_at = time.time()
+            return
         raw = data.encode("utf-8") if isinstance(data, str) else data
         with self.lock:
             fd = self.fd
@@ -977,6 +1160,16 @@ class TuiSession:
 
     def send_text(self, text: str, enter: bool = False) -> None:
         data = str(text)
+        if self.backend == "tmux":
+            if data:
+                if "\n" in data or "\r" in data:
+                    tmux_backend.paste_text(self.tmux_name or "", data, bracketed=True)
+                else:
+                    tmux_backend.send_literal(self.tmux_name or "", data)
+            if enter:
+                tmux_backend.send_key(self.tmux_name or "", "enter")
+            self.updated_at = time.time()
+            return
         if enter:
             data += "\r"
         self.write(data)
@@ -984,6 +1177,10 @@ class TuiSession:
     def send_prompt(self, text: str) -> None:
         """Type a prompt into the Freebuff input box and submit it."""
         body = str(text).replace("\r\n", "\n").replace("\r", "\n")
+        if self.backend == "tmux":
+            tmux_backend.send_prompt(self.tmux_name or "", body)
+            self.updated_at = time.time()
+            return
         if "\n" in body:
             # Bracketed paste keeps newlines inside the input box.
             self.write("\x1b[200~" + body + "\x1b[201~\r")
@@ -991,6 +1188,11 @@ class TuiSession:
             self.write(body + "\r")
 
     def send_keys(self, names: list[str]) -> None:
+        if self.backend == "tmux":
+            for name in names:
+                tmux_backend.send_key(self.tmux_name or "", name)
+            self.updated_at = time.time()
+            return
         sequences = [key_sequence(name) for name in names]
         for sequence in sequences:
             self.write(sequence)
@@ -1002,12 +1204,37 @@ class TuiSession:
             self.screen.resize(rows, cols)
             self.revision += 1
             self.updated_at = time.time()
+            if self.backend == "tmux":
+                if self.alive and self.tmux_name:
+                    with contextlib.suppress(Exception):
+                        tmux_backend.resize(self.tmux_name, rows, cols)
+                        self._capture_tmux(force=True)
+                return
             fd = self.fd
             if fd is not None and self.alive:
                 with contextlib.suppress(OSError):
                     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
     def close(self, grace: float = 0.8) -> None:
+        self.close_requested = True
+        if self.backend == "tmux":
+            name = self.tmux_name
+            if name:
+                with contextlib.suppress(Exception):
+                    self._capture_tmux(force=True)
+            self._monitor_stop.set()
+            if name:
+                with contextlib.suppress(Exception):
+                    tmux_backend.kill_session(name)
+            with self.lock:
+                self.alive = False
+                self.exit_code = None
+                self.updated_at = time.time()
+                self._exit_notified = True
+            monitor = self._monitor_thread
+            if monitor is not None and monitor.is_alive() and threading.current_thread() is not monitor:
+                monitor.join(timeout=0.8)
+            return
         pid = self.pid
         fd = self.fd
         was_alive = self.alive
@@ -1073,12 +1300,17 @@ class TuiSession:
         return data
 
     def view(self, *, include_screen: bool = False, include_chat: bool = False) -> dict[str, Any]:
+        if include_screen and self.backend == "tmux" and self.alive and self.tmux_name:
+            with contextlib.suppress(Exception):
+                self._capture_tmux()
         with self.lock:
             data: dict[str, Any] = {
                 "id": self.id,
                 "name": self.name,
                 "cwd": self.cwd,
                 "command": list(self.argv),
+                "backend": self.backend,
+                "tmux_session": self.tmux_name if self.backend == "tmux" else None,
                 "origin": self.origin,
                 "run_id": self.run_id,
                 "session_id": self.agent_session_id,
@@ -1116,9 +1348,153 @@ class TuiManager:
 
     closed_keep = 20
 
-    def __init__(self, log: Callable[..., None] | None = None) -> None:
+    def __init__(
+        self,
+        log: Callable[..., None] | None = None,
+        on_exit: Callable[[dict[str, Any]], None] | None = None,
+        *,
+        backend: str | None = None,
+        state_path: str | Path | None = None,
+    ) -> None:
         self.log = log
+        self.on_exit = on_exit
+        env_pref = os.environ.get("FH_TMUX", "").strip().lower()
+        if backend in ("tmux", "pty"):
+            chosen = backend
+        elif env_pref in ("0", "false", "no", "off"):
+            chosen = "pty"
+        else:
+            chosen = "tmux" if tmux_backend.available() else "pty"
+        self.backend = chosen
+        self.state_path = (
+            Path(state_path) if state_path is not None else (data_dir() / "tui_sessions.json")
+        )
         self.sessions: dict[str, TuiSession] = {}
+        if self.backend == "tmux":
+            self._restore()
+
+    def _save_state(self) -> None:
+        if self.backend != "tmux":
+            return
+        entries: list[dict[str, Any]] = []
+        for session in self.sessions.values():
+            if session.backend != "tmux" or session.close_requested or not session.tmux_name:
+                continue
+            entries.append(
+                {
+                    "id": session.id,
+                    "name": session.name,
+                    "cwd": session.cwd,
+                    "argv": list(session.argv),
+                    "rows": session.rows,
+                    "cols": session.cols,
+                    "origin": session.origin,
+                    "run_id": session.run_id,
+                    "session_id": session.agent_session_id,
+                    "instance": session.instance,
+                    "meta": dict(session.meta),
+                    "tmux_name": session.tmux_name,
+                    "created_epoch": session.created_at,
+                    "chat_before": sorted(session._chat_before),
+                }
+            )
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp = self.state_path.with_name(
+                f".{self.state_path.name}.tmp-{os.getpid()}-{threading.get_ident()}"
+            )
+            tmp.write_text(json.dumps({"backend": "tmux", "sessions": entries}, indent=2), encoding="utf-8")
+            with contextlib.suppress(OSError):
+                os.chmod(tmp, 0o600)
+            os.replace(tmp, self.state_path)
+        except OSError as exc:
+            if self.log is not None:
+                with contextlib.suppress(Exception):
+                    self.log.warning("could not save TUI tmux state: %s", exc)
+
+    def _restore(self) -> None:
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        entries = raw.get("sessions") if isinstance(raw, dict) else None
+        if not isinstance(entries, list):
+            return
+        try:
+            live = tmux_backend.list_sessions()
+        except Exception:
+            live = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            tmux_name = str(entry.get("tmux_name") or "")
+            if not tmux_name or tmux_name not in live:
+                continue
+            origin = str(entry.get("origin") or "web")
+            if origin in ("run", "delegate"):
+                with contextlib.suppress(Exception):
+                    tmux_backend.kill_session(tmux_name)
+                continue
+            cwd = str(entry.get("cwd") or "")
+            argv = entry.get("argv")
+            if not cwd or not os.path.isdir(cwd) or not isinstance(argv, list) or not argv:
+                continue
+            sid = str(entry.get("id") or new_id("tui"))
+            if sid in self.sessions:
+                continue
+            try:
+                rows = max(MIN_ROWS, min(MAX_ROWS, int(entry.get("rows") or DEFAULT_ROWS)))
+                cols = max(MIN_COLS, min(MAX_COLS, int(entry.get("cols") or DEFAULT_COLS)))
+            except (TypeError, ValueError):
+                rows, cols = DEFAULT_ROWS, DEFAULT_COLS
+            meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
+            session = TuiSession(
+                sid,
+                str(entry.get("name") or "TUI"),
+                cwd,
+                [str(part) for part in argv],
+                rows,
+                cols,
+                origin=origin,
+                run_id=entry.get("run_id"),
+                agent_session_id=entry.get("session_id"),
+                instance=entry.get("instance"),
+                meta=meta,
+                log=self.log,
+                on_exit=self.on_exit,
+                backend="tmux",
+                tmux_name=tmux_name,
+                created_at=entry.get("created_epoch"),
+            )
+            session.started = True
+            chat_before = entry.get("chat_before")
+            if isinstance(chat_before, list):
+                session._chat_before = {str(name) for name in chat_before}
+            try:
+                info = tmux_backend.pane_info(tmux_name)
+                text = tmux_backend.capture(tmux_name)
+            except Exception:
+                continue
+            session._tmux_last_text = text
+            session.screen.load_text(text)
+            session.revision = 1
+            session.pid = int(info["pid"]) if isinstance(info.get("pid"), int) else None
+            if info.get("dead"):
+                session.alive = False
+                session.exit_code = info.get("status") if isinstance(info.get("status"), int) else None
+                session._exit_notified = True
+            else:
+                session.alive = True
+                session._monitor_stop.clear()
+                session._monitor_thread = threading.Thread(
+                    target=session._tmux_loop,
+                    name=f"fh-tui-{sid}-tmux",
+                    daemon=True,
+                )
+                session._monitor_thread.start()
+            self.sessions[sid] = session
+        with contextlib.suppress(Exception):
+            self._save_state()
 
     @property
     def binary(self) -> str:
@@ -1163,6 +1539,7 @@ class TuiManager:
             raise ValueError(f"cols must be between {MIN_COLS} and {MAX_COLS}")
         command = list(argv) if argv else [self.binary, "--cwd", resolved]
         session_id_new = self._new_id()
+        tmux_name = f"fh_{session_id_new}" if self.backend == "tmux" else None
         session = TuiSession(
             session_id_new,
             name or "Freebuff TUI",
@@ -1177,6 +1554,9 @@ class TuiManager:
             instance=instance,
             meta=meta,
             log=self.log,
+            on_exit=self.on_exit,
+            backend=self.backend,
+            tmux_name=tmux_name,
         )
         try:
             session.start()
@@ -1192,6 +1572,7 @@ class TuiManager:
             time.sleep(0.02)
         self.sessions[session.id] = session
         self._prune()
+        self._save_state()
         return session
 
     def _prune(self) -> None:
@@ -1232,15 +1613,24 @@ class TuiManager:
                 key_list = list(keys)
             else:
                 raise ValueError("keys must be a key name or a list of key names")
-        sequences = [(name, key_sequence(name)) for name in key_list]
+        for name in key_list:
+            key_sequence(name)
         if text is not None and not isinstance(text, str):
             raise ValueError("text must be a string")
-        if text is not None and text:
-            session.write(text)
-        for _name, sequence in sequences:
-            session.write(sequence)
-        if enter:
-            session.write("\r")
+        if session.backend == "tmux":
+            if text:
+                session.send_text(text, enter=False)
+            if key_list:
+                session.send_keys(key_list)
+            if enter:
+                session.send_text("", enter=True)
+        else:
+            if text:
+                session.write(text)
+            for name in key_list:
+                session.write(key_sequence(name))
+            if enter:
+                session.write("\r")
         return session.view(include_screen=False)
 
     def resize(self, session_id: str, rows: Any, cols: Any) -> dict[str, Any]:
@@ -1255,11 +1645,13 @@ class TuiManager:
         if not (MIN_COLS <= cols_i <= MAX_COLS):
             raise ValueError(f"cols must be between {MIN_COLS} and {MAX_COLS}")
         session.resize(rows_i, cols_i)
+        self._save_state()
         return session.view(include_screen=False)
 
     def close(self, session_id: str) -> dict[str, Any]:
         session = self.require(session_id)
         session.close()
+        self._save_state()
         return session.view(include_screen=False)
 
     def chat(self, session_id: str) -> dict[str, Any]:
@@ -1268,10 +1660,15 @@ class TuiManager:
         data["session_id"] = session.id
         return data
 
-    def close_all(self) -> None:
+    def close_all(self, *, preserve_tmux: bool = False) -> None:
         for session in list(self.sessions.values()):
             with contextlib.suppress(Exception):
-                session.close(grace=0.3)
+                if preserve_tmux and session.backend == "tmux":
+                    session.pause_monitor()
+                else:
+                    session.close(grace=0.3)
+        if preserve_tmux:
+            self._save_state()
 
 
 # ---------------------------------------------------------------------------
@@ -1375,6 +1772,7 @@ class FreebuffTuiTask:
         self.cwd = cwd
         self.prompt = prompt
         self.sent_prompt = _compose_prompt(prompt, history)
+        self._normalized_sent = self._normalize_text(self.sent_prompt)
         self.rows = rows
         self.cols = cols
         self.name = name or "Freebuff TUI"
@@ -1388,6 +1786,7 @@ class FreebuffTuiTask:
         self.session: TuiSession | None = None
         self.tui_id: str | None = None
         self._baseline: dict[str, int] = {}
+        self._last_chat: dict[str, Any] | None = None
         self._closed = False
 
     async def _emit(
@@ -1413,61 +1812,135 @@ class FreebuffTuiTask:
             or ("/help" in low and "model" in low)
         )
 
-    def _find_progress(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """Return (chat_data, completed_ai_message) for our prompt."""
-        dirs = list_chat_dirs(self.cwd)
-        candidates: list[Path] = []
-        for directory in reversed(dirs):
+    @staticmethod
+    def _normalize_text(text: Any) -> str:
+        return re.sub(r"\s+", " ", str(text or "")).strip()
+
+    def _prompt_matches(self, text: str) -> bool:
+        sent = self._normalized_sent
+        got = self._normalize_text(text)
+        if not sent or not got:
+            return False
+        if got == sent or sent in got or got in sent:
+            return True
+        # Stored prompts may be wrapped, clipped or summarized. Compare long
+        # prefixes so a partial copy still identifies our prompt.
+        for length in (240, 120, 48):
+            if len(sent) >= length and len(got) >= min(length, 24):
+                if got.startswith(sent[:length]) or sent.startswith(got[:length]):
+                    return True
+        return False
+
+    @staticmethod
+    def _is_failure_text(text: str) -> bool:
+        low = text.strip().lower()
+        return low in ("[response interrupted]", "response interrupted", "[interrupted]")
+
+    def _completed_answer(
+        self,
+        raw_messages: list[dict[str, Any]],
+        normalized: list[dict[str, Any]],
+        user_index: int,
+    ) -> dict[str, Any] | None:
+        """Return the first completed assistant message with real text after a user turn."""
+        for idx in range(user_index + 1, len(raw_messages)):
+            msg = normalized[idx]
+            if msg.get("role") != "assistant":
+                continue
+            text = str(msg.get("text") or "").strip()
+            if not text or self._is_failure_text(text):
+                continue
+            raw = raw_messages[idx]
+            if raw.get("isComplete") is True:
+                return msg
+            # Some Freebuff versions omit isComplete on older chats.
+            if "isComplete" not in raw:
+                return msg
+        return None
+
+    def _candidate_chats(self) -> list[tuple[dict[str, Any], int]]:
+        """Chat logs that changed since this task started, newest first."""
+        candidates: list[tuple[dict[str, Any], int]] = []
+        for directory in reversed(list_chat_dirs(self.cwd)):
             name = directory.name
+            baseline = int(self._baseline.get(name, 0))
             if name in self._baseline:
-                meta_count = _chat_meta_count(directory)
-                if meta_count is None:
+                count = _chat_meta_count(directory)
+                if count is None:
                     try:
                         raw = json.loads((directory / "chat-messages.json").read_text(encoding="utf-8"))
-                        meta_count = len(raw) if isinstance(raw, list) else 0
+                        count = len(raw) if isinstance(raw, list) else 0
                     except Exception:
-                        meta_count = 0
-                if meta_count <= self._baseline.get(name, 0):
+                        count = 0
+                if count <= baseline:
                     continue
-            candidates.append(directory)
-        for directory in candidates:
             data = read_chat_dir(directory)
+            if not (data.get("raw") or []):
+                continue
+            candidates.append((data, baseline))
+        return candidates
+
+    def _find_progress(
+        self, *, final: bool = False
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Return (chat_data, completed_ai_message) for our prompt.
+
+        Matching is layered as a failsafe: first compare the normalized prompt
+        text (including text attachments), then accept the first new user
+        message in a chat that changed after this task started, and finally
+        (only before a timeout/exit) accept any complete assistant answer in a
+        chat log written during this task.
+        """
+        candidates = self._candidate_chats()
+        # 1. Prompt text match. Handles long prompts stored as attachments,
+        # wrapped whitespace, and clipped copies.
+        for data, _baseline in candidates:
             raw_messages = data.get("raw") or []
             normalized = data.get("messages") or []
-            if not raw_messages:
-                continue
-            user_index: int | None = None
             for idx in range(len(raw_messages) - 1, -1, -1):
                 msg = normalized[idx]
                 if msg.get("role") != "user":
                     continue
-                if msg.get("text") == self.sent_prompt or self.sent_prompt in (msg.get("text") or ""):
+                if self._prompt_matches(str(msg.get("text") or "")):
+                    return data, self._completed_answer(raw_messages, normalized, idx)
+        # 2. New user message fallback. Freebuff may change how it stores the
+        # prompt; any user turn appended after we started is ours.
+        for data, baseline in candidates:
+            raw_messages = data.get("raw") or []
+            normalized = data.get("messages") or []
+            user_index: int | None = None
+            for idx in range(max(0, baseline), len(raw_messages)):
+                if normalized[idx].get("role") == "user":
                     user_index = idx
                     break
-            if user_index is None:
-                continue
-            for idx in range(user_index + 1, len(raw_messages)):
-                msg = normalized[idx]
-                if msg.get("role") != "assistant":
-                    continue
-                raw = raw_messages[idx]
-                if raw.get("isComplete") is True:
-                    return data, msg
-                # Some Freebuff versions omit isComplete on older chats.
-                if "isComplete" not in raw and isinstance(msg.get("text"), str) and msg["text"].strip():
-                    return data, msg
-            return data, None
+            if user_index is not None:
+                return data, self._completed_answer(raw_messages, normalized, user_index)
+        # 3. Last-resort scan used only when the task is about to end.
+        if final:
+            for data, _baseline in candidates:
+                raw_messages = data.get("raw") or []
+                normalized = data.get("messages") or []
+                for idx in range(len(raw_messages) - 1, -1, -1):
+                    msg = normalized[idx]
+                    if msg.get("role") != "assistant":
+                        continue
+                    text = str(msg.get("text") or "").strip()
+                    if not text or self._is_failure_text(text):
+                        continue
+                    raw = raw_messages[idx]
+                    if raw.get("isComplete") is True or "isComplete" not in raw:
+                        return data, msg
         return None, None
 
     async def run(
         self,
         *,
-        timeout: float,
+        timeout: float | None,
         on_event: Callable[[str, dict[str, Any]], Any] | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         started = time.time()
-        deadline = time.time() + max(0.1, float(timeout))
+        deadline = None if timeout is None else time.time() + max(0.1, float(timeout))
         for path in list_chat_dirs(self.cwd):
             count = _chat_meta_count(path)
             if count is None:
@@ -1520,9 +1993,11 @@ class FreebuffTuiTask:
         )
         try:
             # 1. Wait for the prompt box to appear.
-            ready_deadline = time.time() + max(1.0, self.ready_timeout)
+            ready_deadline = (
+                None if timeout is None else time.time() + max(1.0, self.ready_timeout)
+            )
             ready = False
-            while time.time() < ready_deadline:
+            while ready_deadline is None or time.time() < ready_deadline:
                 if cancel_check is not None and cancel_check():
                     return self._finish("cancelled", "Run cancelled by user.", started)
                 if not session.alive:
@@ -1534,7 +2009,7 @@ class FreebuffTuiTask:
                 if self._ready_screen(session.screen_text()):
                     ready = True
                     break
-                if time.time() > deadline:
+                if deadline is not None and time.time() > deadline:
                     return self._finish("timeout", "Freebuff TUI did not become ready before the timeout.", started)
                 await asyncio.sleep(0.15)
             if not ready and session.alive and session.screen_text().strip():
@@ -1558,13 +2033,12 @@ class FreebuffTuiTask:
                 return self._finish("failed", f"Could not type into the Freebuff TUI: {exc}", started)
             self._sent_at = time.time()
             emitted_tools: set[str] = set()
-            last_chat: dict[str, Any] | None = None
             while True:
                 if cancel_check is not None and cancel_check():
                     return self._finish("cancelled", "Run cancelled by user.", started)
                 chat_data, done_msg = self._find_progress()
-                if chat_data is not None and chat_data.get("chat_id") != (last_chat or {}).get("chat_id"):
-                    last_chat = chat_data
+                if chat_data is not None:
+                    self._last_chat = chat_data
                 # Emit tool activity as soon as it appears.
                 if chat_data is not None:
                     for msg in chat_data.get("messages") or []:
@@ -1594,74 +2068,74 @@ class FreebuffTuiTask:
                                 },
                             )
                 if done_msg is not None and chat_data is not None:
-                    answer = str(done_msg.get("text") or "").strip()
-                    tools: list[dict[str, Any]] = []
-                    for msg in chat_data.get("messages") or []:
-                        if msg.get("role") == "assistant":
-                            tools.extend(msg.get("tools") or [])
-                    changed = extract_tui_changed_files(tools)
-                    elapsed_ms = int((time.time() - started) * 1000)
-                    await self._emit(
-                        on_event,
-                        "model_call",
-                        {
-                            "scope": "main",
-                            "provider": "freebuff-tui",
-                            "model": "freebuff-tui",
-                            "status": None,
-                            "ok": True,
-                            "elapsed_ms": elapsed_ms,
-                            "usage": None,
-                            "rate_limit": None,
-                        },
-                    )
-                    if answer:
-                        await self._emit(on_event, "text", {"text": answer})
-                    return {
-                        "status": "succeeded",
-                        "answer": answer,
-                        "error": None,
-                        "tools": tools,
-                        "changed_files": changed,
-                        "chat_id": chat_data.get("chat_id"),
-                        "chat_dir": chat_data.get("path"),
-                        "messages": chat_data.get("messages") or [],
-                        "elapsed_ms": elapsed_ms,
-                        "tui_id": session.id,
-                    }
+                    return await self._answer_result(chat_data, done_msg, started, on_event)
                 if not session.alive:
                     # One final check in case the answer was written just before exit.
-                    chat_data, done_msg = self._find_progress()
+                    chat_data, done_msg = self._find_progress(final=True)
                     if done_msg is not None and chat_data is not None:
-                        answer = str(done_msg.get("text") or "").strip()
-                        return {
-                            "status": "succeeded",
-                            "answer": answer,
-                            "error": None,
-                            "tools": [],
-                            "changed_files": extract_tui_changed_files(
-                                [t for m in chat_data.get("messages") or [] if m.get("role") == "assistant" for t in (m.get("tools") or [])]
-                            ),
-                            "chat_id": chat_data.get("chat_id"),
-                            "chat_dir": chat_data.get("path"),
-                            "messages": chat_data.get("messages") or [],
-                            "elapsed_ms": int((time.time() - started) * 1000),
-                            "tui_id": session.id,
-                        }
+                        return await self._answer_result(chat_data, done_msg, started, on_event)
                     return self._finish(
                         "failed",
                         f"Freebuff TUI exited before the task finished (exit code {session.exit_code}). {self._screen_tail(session)}",
                         started,
                     )
-                if time.time() >= deadline:
+                if deadline is not None and time.time() >= deadline:
+                    # Failsafe: never discard an answer that was written but
+                    # not matched by the normal poll.
+                    chat_data, done_msg = self._find_progress(final=True)
+                    if done_msg is not None and chat_data is not None:
+                        return await self._answer_result(chat_data, done_msg, started, on_event)
                     return self._finish(
                         "timeout",
-                        f"Freebuff TUI did not finish within {timeout:g}s. {self._screen_tail(session)}",
+                        f"Freebuff TUI did not finish within {float(timeout):g}s. {self._screen_tail(session)}",
                         started,
                     )
                 await asyncio.sleep(self.poll_interval)
         finally:
             await self._close_session()
+
+    async def _answer_result(
+        self,
+        chat_data: dict[str, Any],
+        done_msg: dict[str, Any],
+        started: float,
+        on_event: Callable[[str, dict[str, Any]], Any] | None,
+    ) -> dict[str, Any]:
+        answer = str(done_msg.get("text") or "").strip()
+        tools: list[dict[str, Any]] = []
+        for msg in chat_data.get("messages") or []:
+            if msg.get("role") == "assistant":
+                tools.extend(msg.get("tools") or [])
+        changed = extract_tui_changed_files(tools)
+        elapsed_ms = int((time.time() - started) * 1000)
+        await self._emit(
+            on_event,
+            "model_call",
+            {
+                "scope": "main",
+                "provider": "freebuff-tui",
+                "model": "freebuff-tui",
+                "status": None,
+                "ok": True,
+                "elapsed_ms": elapsed_ms,
+                "usage": None,
+                "rate_limit": None,
+            },
+        )
+        if answer:
+            await self._emit(on_event, "text", {"text": answer})
+        return {
+            "status": "succeeded",
+            "answer": answer,
+            "error": None,
+            "tools": tools,
+            "changed_files": changed,
+            "chat_id": chat_data.get("chat_id"),
+            "chat_dir": chat_data.get("path"),
+            "messages": chat_data.get("messages") or [],
+            "elapsed_ms": elapsed_ms,
+            "tui_id": self.tui_id,
+        }
 
     def _screen_tail(self, session: TuiSession) -> str:
         text = session.screen_text().strip()
@@ -1671,12 +2145,22 @@ class FreebuffTuiTask:
         return "Last screen: " + preview(" | ".join(lines[-3:]), 240)
 
     def _finish(self, status: str, error: str, started: float) -> dict[str, Any]:
+        chat_data = self._last_chat if isinstance(self._last_chat, dict) else {}
+        raw_messages = chat_data.get("messages")
+        messages = raw_messages if isinstance(raw_messages, list) else []
+        tools: list[dict[str, Any]] = []
+        for msg in messages:
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                tools.extend(
+                    tool for tool in (msg.get("tools") or []) if isinstance(tool, dict)
+                )
         return {
             "status": status,
             "answer": "",
             "error": error,
-            "tools": [],
-            "changed_files": [],
+            "tools": tools,
+            "changed_files": extract_tui_changed_files(tools),
+            "messages": messages,
             "elapsed_ms": int((time.time() - started) * 1000),
             "tui_id": self.tui_id,
         }

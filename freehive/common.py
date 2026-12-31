@@ -275,11 +275,26 @@ def _as_list(value: Any) -> list[str]:
     return []
 
 
+def _as_bool(value: Any, fallback: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+    return fallback
+
+
 # Env override for each config key: config key -> (env var name, cast).
 CONFIG_ENV_VARS: dict[str, tuple[str, Callable[[str], Any]]] = {
     "max_concurrent": ("FH_MAX_CONCURRENT", int),
     "run_timeout": ("FH_RUN_TIMEOUT", float),
     "approval_timeout": ("FH_APPROVAL_TIMEOUT", float),
+    "always_approve": ("FH_ALWAYS_APPROVE", _as_bool),
     "backend": ("FH_BACKEND", str),
     "default_provider": ("FH_DEFAULT_PROVIDER", str),
     "delegate_timeout": ("FH_DELEGATE_TIMEOUT", float),
@@ -287,6 +302,8 @@ CONFIG_ENV_VARS: dict[str, tuple[str, Callable[[str], Any]]] = {
     "provider_timeout": ("FH_PROVIDER_TIMEOUT", float),
     "provider_order": ("FH_PROVIDER_ORDER", _as_list),
     "projects_root": ("FH_PROJECTS_ROOT", str),
+    "web_host": ("FH_WEB_HOST", str),
+    "web_port": ("FH_WEB_PORT", int),
 }
 
 
@@ -296,13 +313,16 @@ def load_config() -> dict[str, Any]:
         "max_concurrent": 3,
         "run_timeout": 1800.0,
         "approval_timeout": 43200.0,
+        "always_approve": False,
         "backend": "freehive",
         "default_provider": DEFAULT_PROVIDER,
-        "delegate_timeout": 240.0,
+        "delegate_timeout": 600.0,
         "delegate_concurrency": 8,
-        "provider_timeout": 120.0,
+        "provider_timeout": 600.0,
         "provider_order": [],
         "projects_root": "",
+        "web_host": "127.0.0.1",
+        "web_port": 8787,
         "providers": {},
     }
     cfg_file = config_file_path()
@@ -327,9 +347,10 @@ def load_config() -> dict[str, Any]:
     cfg["max_concurrent"] = _as_int(cfg.get("max_concurrent"), 3)
     cfg["run_timeout"] = _as_float(cfg.get("run_timeout"), 1800.0)
     cfg["approval_timeout"] = _as_float(cfg.get("approval_timeout"), 43200.0)
-    cfg["delegate_timeout"] = _as_float(cfg.get("delegate_timeout"), 240.0)
+    cfg["always_approve"] = _as_bool(cfg.get("always_approve"), False)
+    cfg["delegate_timeout"] = _as_float(cfg.get("delegate_timeout"), 600.0)
     cfg["delegate_concurrency"] = _as_int(cfg.get("delegate_concurrency"), 8)
-    cfg["provider_timeout"] = _as_float(cfg.get("provider_timeout"), 120.0)
+    cfg["provider_timeout"] = _as_float(cfg.get("provider_timeout"), 600.0)
     cfg["backend"] = "fake" if str(cfg.get("backend") or "").strip().lower() == "fake" else "freehive"
     default_provider = str(cfg.get("default_provider") or DEFAULT_PROVIDER).strip().lower()
     cfg["default_provider"] = default_provider or DEFAULT_PROVIDER
@@ -339,6 +360,12 @@ def load_config() -> dict[str, Any]:
     if not root_path.is_absolute():
         root_path = Path.home() / root_path
     cfg["projects_root"] = os.path.realpath(str(root_path))
+    cfg["web_host"] = str(cfg.get("web_host") or "127.0.0.1").strip() or "127.0.0.1"
+    try:
+        web_port = int(cfg.get("web_port"))
+    except (TypeError, ValueError):
+        web_port = 8787
+    cfg["web_port"] = web_port if 0 <= web_port <= 65535 else 8787
     raw_providers = cfg.get("providers")
     cfg["providers"] = raw_providers if isinstance(raw_providers, dict) else {}
     return cfg
