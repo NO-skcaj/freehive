@@ -322,7 +322,6 @@ CONFIG_ENV_VARS: dict[str, tuple[str, Callable[[str], Any]]] = {
     "max_concurrent": ("FH_MAX_CONCURRENT", int),
     "run_timeout": ("FH_RUN_TIMEOUT", float),
     "approval_timeout": ("FH_APPROVAL_TIMEOUT", float),
-    "always_approve": ("FH_ALWAYS_APPROVE", _as_bool),
     "backend": ("FH_BACKEND", str),
     "default_provider": ("FH_DEFAULT_PROVIDER", str),
     "delegate_timeout": ("FH_DELEGATE_TIMEOUT", float),
@@ -347,7 +346,6 @@ def load_config() -> dict[str, Any]:
         "max_concurrent": 3,
         "run_timeout": 1800.0,
         "approval_timeout": 43200.0,
-        "always_approve": False,
         "backend": "freehive",
         "default_provider": DEFAULT_PROVIDER,
         "delegate_timeout": 600.0,
@@ -387,7 +385,6 @@ def load_config() -> dict[str, Any]:
     cfg["max_concurrent"] = _as_int(cfg.get("max_concurrent"), 3)
     cfg["run_timeout"] = _as_float(cfg.get("run_timeout"), 1800.0)
     cfg["approval_timeout"] = _as_float(cfg.get("approval_timeout"), 43200.0)
-    cfg["always_approve"] = _as_bool(cfg.get("always_approve"), False)
     cfg["delegate_timeout"] = _as_float(cfg.get("delegate_timeout"), 600.0)
     cfg["delegate_concurrency"] = _as_int(cfg.get("delegate_concurrency"), 8)
     cfg["swarm_min_agents"] = _as_int(cfg.get("swarm_min_agents"), 4)

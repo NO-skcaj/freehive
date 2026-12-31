@@ -1380,14 +1380,16 @@ function approvalItem(a) {
   return '<div class="item"><div class="title">' + pill('pending') + '<span class="pill info">' + esc(a.kind) + '</span><span class="mono small">' + esc(a.id) + '</span></div>'
     + '<div class="meta">' + esc(a.summary) + '</div>' + detail
     + '<div class="inline-form"><button class="primary" onclick="decideApproval(\'' + esc(a.id) + '\', true)">Approve</button>'
+    + (String(a.kind || '').toLowerCase() !== 'shell' ? '<button onclick="decideApproval(\'' + esc(a.id) + '\', true, true)">Approve all for this run</button>' : '')
     + '<button class="danger" onclick="decideApproval(\'' + esc(a.id) + '\', false)">Deny</button>'
     + '<span class="small">expires ' + esc(fmtTime(a.expires_at)) + '</span></div></div>';
 }
 
-async function decideApproval(id, approved) {
+async function decideApproval(id, approved, forRun) {
   try {
-    await api('/api/approvals/' + encodeURIComponent(id) + '/' + (approved ? 'approve' : 'deny'), { method: 'POST', body: {} });
-    toast((approved ? 'Approved ' : 'Denied ') + id);
+    const body = (approved && forRun) ? { for_run: true } : {};
+    await api('/api/approvals/' + encodeURIComponent(id) + '/' + (approved ? 'approve' : 'deny'), { method: 'POST', body });
+    toast((approved ? (forRun ? 'Approved all for this run: ' : 'Approved ') : 'Denied ') + id);
     if (S.modalRun) await loadRunModal(S.modalRun);
     if (S.currentRefresh) await S.currentRefresh();
   } catch (e) { if (!e.unauthorized) toast(e.message, 'bad'); }
@@ -2964,47 +2966,12 @@ async function tuiClose() {
 /* Approvals                                                          */
 /* ------------------------------------------------------------------ */
 
-function renderAlwaysAutoApprove(on) {
-  const btn = document.getElementById('ap-always-approve');
-  if (btn) {
-    btn.dataset.on = on ? '1' : '0';
-    btn.textContent = 'Always auto-approve: ' + (on ? 'On' : 'Off');
-    btn.classList.toggle('primary', on);
-    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-  }
-  const state = document.getElementById('ap-always-approve-state');
-  if (state) {
-    state.textContent = on
-      ? 'New and pending approval requests are approved automatically.'
-      : 'Approval requests wait for a decision.';
-  }
-}
-
-async function toggleAlwaysAutoApprove() {
-  const btn = document.getElementById('ap-always-approve');
-  if (!btn) return;
-  const next = btn.dataset.on !== '1';
-  btn.disabled = true;
-  try {
-    const res = await api('/api/settings', { method: 'POST', body: { always_approve: next } });
-    const on = !!(res.settings && res.settings.always_approve);
-    renderAlwaysAutoApprove(on);
-    toast('Always auto-approve ' + (on ? 'on' : 'off'));
-    if (S.currentRefresh) await S.currentRefresh();
-  } catch (err) {
-    if (!err.unauthorized) toast(err.message, 'bad');
-  } finally { btn.disabled = false; }
-}
-
 async function renderApprovals(key) {
   $('#main').innerHTML = '<div class="card"><div class="bar"><h2 style="margin:0">Pending approvals</h2><span class="small">Decide requests from coding agents.</span></div>'
-    + '<div class="inline-form" style="margin-bottom:8px"><button type="button" id="ap-always-approve" aria-pressed="false" onclick="toggleAlwaysAutoApprove()">Always auto-approve: Off</button>'
-    + '<span class="small" id="ap-always-approve-state"></span></div>'
-    + '<div class="small" style="margin-bottom:10px">This preference is saved in the FreeHive config file and stays on after service restarts. When on, new and pending approval requests are approved automatically.</div>'
+    + '<div class="small" style="margin-bottom:10px">Approve all for this run approves the remaining permission requests in that run only. Shell commands always wait for an explicit approval.</div>'
     + '<div id="ap-list"></div></div>';
   async function refresh() {
     const data = await api('/api/approvals');
-    if (data.always_approve !== undefined) renderAlwaysAutoApprove(!!data.always_approve);
     const approvals = data.approvals || [];
     setHtml('ap-list', approvals.length ? '<div class="list">' + approvals.map((a) => approvalItem(a)).join('') + '</div>' : emptyRow('No pending approvals.'));
     S.currentRefresh = refresh;
@@ -3354,14 +3321,6 @@ async function renderSettings(key) {
       <div class="small" style="margin-top:6px">Notifications appear for finished runs (success, failure, cancel or interrupt), approval requests and expirations, finished or failed project plans, TUI session exits and service restarts.</div>
     </div>
     <div class="card">
-      <h2>Approvals</h2>
-      <div class="small">When always approve is on, new approval requests from coding agents and project tasks are approved automatically. Pending requests are approved when you turn it on.</div>
-      <div class="inline-form">
-        <button type="button" id="st-always-approve" aria-pressed="false">Always approve: Off</button>
-        <span class="small" id="st-always-approve-state"></span>
-      </div>
-    </div>
-    <div class="card">
       <h2>Projects</h2>
       <form id="st-form">
         <label class="field">Default projects root folder<input id="st-projects-root" placeholder="~/Documents" required></label>
@@ -3453,15 +3412,6 @@ async function renderSettings(key) {
     setVal('st-web-host', s.web_host);
     setVal('st-web-port', s.web_port);
     const setText = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = value; };
-    const always = !!s.always_approve;
-    const alwaysBtn = document.getElementById('st-always-approve');
-    if (alwaysBtn) {
-      alwaysBtn.dataset.on = always ? '1' : '0';
-      alwaysBtn.textContent = 'Always approve: ' + (always ? 'On' : 'Off');
-      alwaysBtn.classList.toggle('primary', always);
-      alwaysBtn.setAttribute('aria-pressed', always ? 'true' : 'false');
-    }
-    setText('st-always-approve-state', always ? 'All new approval requests are approved automatically.' : 'Approval requests wait for a decision.');
     setText('st-backend', s.backend || '-');
     setText('st-config-file', data.config_file || '-');
     setText('st-data-dir', data.data_dir || '-');
@@ -3515,19 +3465,6 @@ async function renderSettings(key) {
       if (msg) msg.textContent = err.message;
       if (!err.unauthorized) toast(err.message, 'bad');
     } finally { if (btn) btn.disabled = false; }
-  });
-
-  const alwaysBtn = $('#st-always-approve');
-  if (alwaysBtn) alwaysBtn.addEventListener('click', async () => {
-    const next = alwaysBtn.dataset.on !== '1';
-    alwaysBtn.disabled = true;
-    try {
-      const res = await api('/api/settings', { method: 'POST', body: { always_approve: next } });
-      fillSettings(res);
-      toast('Always approve ' + (next ? 'on' : 'off'));
-    } catch (err) {
-      if (!err.unauthorized) toast(err.message, 'bad');
-    } finally { alwaysBtn.disabled = false; }
   });
 
   function fillNotifSettings() {

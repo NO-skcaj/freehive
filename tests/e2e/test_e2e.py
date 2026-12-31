@@ -4022,91 +4022,52 @@ class E2ETests(unittest.TestCase):
         self.assertEqual(plan["tasks"][0]["status"], "succeeded", plan["tasks"])
         self.assertIn("TUI_TASK", plan["tasks"][0]["answer"])
 
-    def test_40_always_approve_setting(self) -> None:
+    def test_40_approve_all_for_run(self) -> None:
         self.env.start()
         base = self.env.web_base
         token = self.env.web_token
         poll(lambda: _health_ok(base), timeout=8.0)
         code, html = http_json("GET", base + "/", token=token)
         self.assertEqual(code, 200)
-        self.assertIn("st-always-approve", html)
-        self.assertIn("Always approve", html)
+        self.assertNotIn("st-always-approve", html)
+        self.assertNotIn("ap-always-approve", html)
+        self.assertIn("Approve all for this run", html)
         self.make_instance()
 
         code, settings_data = http_json("GET", base + "/api/settings", token=token)
         self.assertEqual(code, 200, settings_data)
-        self.assertFalse(settings_data["settings"]["always_approve"])
+        self.assertNotIn("always_approve", settings_data["settings"])
 
-        # Invalid values are rejected.
+        # The old persistent always-approve setting is gone and rejected.
         code, bad = http_json(
-            "POST", base + "/api/settings", token=token, body={"always_approve": "maybe"}
-        )
-        self.assertEqual(code, 400, bad)
-
-        # Turning always approve on still waits for shell commands.
-        code, saved = http_json(
             "POST", base + "/api/settings", token=token, body={"always_approve": True}
         )
-        self.assertEqual(code, 200, saved)
-        self.assertTrue(saved["saved"])
-        self.assertTrue(saved["settings"]["always_approve"])
-        cfg_on_disk = json.loads(self.env.config_file.read_text(encoding="utf-8"))
-        self.assertTrue(cfg_on_disk["always_approve"])
+        self.assertEqual(code, 400, bad)
+        cfg = json.loads(self.env.config_file.read_text(encoding="utf-8"))
+        self.assertNotIn("always_approve", cfg)
 
-        _, run_id = self.run_prompt("demo", "SHELL: echo auto-approved")
+        # A shell request still waits for a person, even when approved with for_run.
+        _, run_id = self.run_prompt("demo", "SHELL: echo explicit-shell")
         rc, wait_data = self.wait_run(run_id)
         self.assertEqual(rc, 6, wait_data)
         req_id = wait_data["approval"]["id"]
         code, approved = http_json(
-            "POST", base + f"/api/approvals/{req_id}/approve", token=token, body={}
+            "POST",
+            base + f"/api/approvals/{req_id}/approve",
+            token=token,
+            body={"for_run": True},
         )
         self.assertEqual(code, 200, approved)
+        self.assertFalse(approved.get("approve_all"))
         rc, wait_data = self.wait_run(run_id, timeout=10)
         self.assertEqual(rc, 0, wait_data)
         rc, res, _, _ = self.env.run_json("result", run_id)
         self.assertEqual(rc, 0)
-        self.assertIn("shell command approved and ran: echo auto-approved", res["answer"])
+        self.assertIn("shell command approved and ran: echo explicit-shell", res["answer"])
 
-        # Turning it on does not auto-approve an already pending shell request.
-        code, off = http_json(
-            "POST", base + "/api/settings", token=token, body={"always_approve": False}
-        )
-        self.assertEqual(code, 200, off)
-        _, pending_run = self.run_prompt("demo", "SHELL: echo pending-approved")
-        rc, wait_data = self.wait_run(pending_run)
-        self.assertEqual(rc, 6, wait_data)
-        code, on = http_json(
-            "POST", base + "/api/settings", token=token, body={"always_approve": True}
-        )
-        self.assertEqual(code, 200, on)
-        rc, wait_data = self.wait_run(pending_run, timeout=2)
-        self.assertEqual(rc, 6, wait_data)
-        req_id = wait_data["approval"]["id"]
-        code, approved = http_json(
-            "POST", base + f"/api/approvals/{req_id}/approve", token=token, body={}
-        )
-        self.assertEqual(code, 200, approved)
-        rc, wait_data = self.wait_run(pending_run, timeout=10)
-        self.assertEqual(rc, 0, wait_data)
-        rc, res, _, _ = self.env.run_json("result", pending_run)
-        self.assertEqual(rc, 0)
-        self.assertIn("shell command approved and ran: echo pending-approved", res["answer"])
-
-        # Turning it off makes later requests wait again.
-        code, off = http_json(
-            "POST", base + "/api/settings", token=token, body={"always_approve": False}
-        )
-        self.assertEqual(code, 200, off)
-        _, wait_run_id = self.run_prompt("demo", "SHELL: echo needs-decision")
-        rc, wait_data = self.wait_run(wait_run_id)
-        self.assertEqual(rc, 6, wait_data)
-        req_id = wait_data["approval"]["id"]
-        code, approved = http_json(
-            "POST", base + f"/api/approvals/{req_id}/approve", token=token, body={}
-        )
-        self.assertEqual(code, 200, approved)
-        rc, wait_data = self.wait_run(wait_run_id)
-        self.assertEqual(rc, 0, wait_data)
+        # Approve-all is session-scoped and never written to the config file.
+        cfg = json.loads(self.env.config_file.read_text(encoding="utf-8"))
+        self.assertNotIn("always_approve", cfg)
 
     def test_41_restart_service_cli_and_web(self) -> None:
         # The service starts the web dashboard; `fh web` prints its URL.
@@ -4529,7 +4490,7 @@ class E2ETests(unittest.TestCase):
         self.assertIn("mock failure 500", retry_prompt)
         self.assertIn("progress.txt", retry_prompt)
 
-    def test_44_always_auto_approve_button_persists(self) -> None:
+    def test_44_approve_all_ui_and_no_persistence(self) -> None:
         self.env.start()
         base = self.env.web_base
         token = self.env.web_token
@@ -4537,66 +4498,29 @@ class E2ETests(unittest.TestCase):
 
         code, html = http_json("GET", base + "/", token=token)
         self.assertEqual(code, 200)
-        self.assertIn("ap-always-approve", html)
-        self.assertIn("Always auto-approve", html)
-        self.assertIn("toggleAlwaysAutoApprove", html)
-        self.assertIn("st-always-approve", html)
+        self.assertIn("Approve all for this run", html)
+        self.assertIn("decideApproval", html)
+        self.assertNotIn("ap-always-approve", html)
+        self.assertNotIn("st-always-approve", html)
         self.make_instance()
 
         code, approvals = http_json("GET", base + "/api/approvals", token=token)
         self.assertEqual(code, 200, approvals)
-        self.assertFalse(approvals["always_approve"])
+        self.assertNotIn("always_approve", approvals)
 
-        # The Approvals tab button saves the same always_approve preference.
-        code, saved = http_json(
-            "POST", base + "/api/settings", token=token, body={"always_approve": True}
-        )
-        self.assertEqual(code, 200, saved)
-        self.assertTrue(saved["settings"]["always_approve"])
-        cfg_on_disk = json.loads(self.env.config_file.read_text(encoding="utf-8"))
-        self.assertTrue(cfg_on_disk["always_approve"])
-        code, approvals = http_json("GET", base + "/api/approvals", token=token)
-        self.assertEqual(code, 200, approvals)
-        self.assertTrue(approvals["always_approve"])
-
-        # The saved preference survives a service restart and still works.
-        rc, restarted, out, err = self.env.run_json("service", "restart")
-        self.assertEqual(rc, 0, out + err)
-        self.assertTrue(restarted.get("restarted"))
-        code, settings_after = http_json("GET", base + "/api/settings", token=token)
-        self.assertEqual(code, 200, settings_after)
-        self.assertTrue(settings_after["settings"]["always_approve"])
-        code, approvals_after = http_json("GET", base + "/api/approvals", token=token)
-        self.assertEqual(code, 200, approvals_after)
-        self.assertTrue(approvals_after["always_approve"])
-        # Shell commands always wait for a person, even when always_approve is on.
-        _, run_id = self.run_prompt("demo", "SHELL: echo persisted-auto-approved")
+        # A normal approval decision resolves the request.
+        _, run_id = self.run_prompt("demo", "SHELL: echo ui-approved")
         rc, wait_data = self.wait_run(run_id)
         self.assertEqual(rc, 6, wait_data)
         req_id = wait_data["approval"]["id"]
-        code, approved_req = http_json(
+        code, approved = http_json(
             "POST", base + f"/api/approvals/{req_id}/approve", token=token, body={}
         )
-        self.assertEqual(code, 200, approved_req)
-        rc, wait_data = self.wait_run(run_id)
+        self.assertEqual(code, 200, approved)
+        rc, wait_data = self.wait_run(run_id, timeout=10)
         self.assertEqual(rc, 0, wait_data)
-        rc, result, _, _ = self.env.run_json("result", run_id)
-        self.assertEqual(rc, 0)
-        self.assertIn(
-            "shell command approved and ran: echo persisted-auto-approved",
-            result["answer"],
-        )
-
-        # Turning it off is saved too.
-        code, off = http_json(
-            "POST", base + "/api/settings", token=token, body={"always_approve": False}
-        )
-        self.assertEqual(code, 200, off)
-        code, approvals_off = http_json("GET", base + "/api/approvals", token=token)
-        self.assertEqual(code, 200, approvals_off)
-        self.assertFalse(approvals_off["always_approve"])
-        cfg_off = json.loads(self.env.config_file.read_text(encoding="utf-8"))
-        self.assertFalse(cfg_off["always_approve"])
+        cfg = json.loads(self.env.config_file.read_text(encoding="utf-8"))
+        self.assertNotIn("always_approve", cfg)
 
     def test_35_tmux_tui_survives_service_restart(self) -> None:
         tmux_exe = shutil.which("tmux")

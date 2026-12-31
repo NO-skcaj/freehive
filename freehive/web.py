@@ -386,12 +386,7 @@ def handle_get(app: WebServer, segs: list[str], query: dict[str, list[str]]) -> 
         return rpc("schedule.list", {})
     if segs == ["api", "approvals"]:
         overview = rpc("status.get", {})
-        service = overview.get("service") if isinstance(overview.get("service"), dict) else {}
-        config = service.get("config") if isinstance(service.get("config"), dict) else {}
-        return {
-            "approvals": overview.get("pending_approvals") or [],
-            "always_approve": bool(config.get("always_approve")),
-        }
+        return {"approvals": overview.get("pending_approvals") or []}
     if segs == ["api", "providers"]:
         return rpc("providers.list", {})
     if segs == ["api", "auth"]:
@@ -524,9 +519,8 @@ def handle_post(app: WebServer, segs: list[str], body: dict[str, Any]) -> Any:
         return rpc("project.plan.revise", params)
     if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "plan" and segs[4] == "approve":
         params = {"project": segs[2]}
-        for key in ("reviewed_shell_tests", "confirm_shell_tests"):
-            if body.get(key) is not None:
-                params[key] = body[key]
+        if body.get("reviewed_shell_tests") is not None:
+            params["reviewed_shell_tests"] = body["reviewed_shell_tests"]
         return rpc("project.plan.approve", params)
     if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "tasks" and segs[4] == "restart":
         params = {"project": segs[2]}
@@ -584,7 +578,10 @@ def handle_post(app: WebServer, segs: list[str], body: dict[str, Any]) -> Any:
         return {"session_id": session_id, "cancelled": cancelled}
     if len(segs) == 4 and segs[:2] == ["api", "approvals"] and segs[3] in ("approve", "deny"):
         method = "approve.request" if segs[3] == "approve" else "deny.request"
-        return rpc(method, {"request": segs[2]})
+        params = {"request": segs[2]}
+        if segs[3] == "approve" and (body.get("for_run") is True or body.get("approve_all") is True):
+            params["for_run"] = True
+        return rpc(method, params)
     if segs == ["api", "schedules"]:
         params = _optional(body, ("instance", "prompt", "at", "provider", "model"))
         params["instance"] = _require(body, "instance")
