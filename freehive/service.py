@@ -28,7 +28,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from . import keychain, orchestrate, plans, tmux as tmux_backend
+from . import keychain, orchestrate, plandoc, plans, review_restart, reviews, verify, tmux as tmux_backend
 from .agents import (
     AGENT_CREDENTIALS,
     AGENT_IDS,
@@ -95,6 +95,7 @@ from .common import (
     update_config_file,
 )
 from .db import Database
+from .metrics import ALLOWED_CALL_SOURCES, MetricsStore, route_score
 from .providers import ModelCallError, ProviderError, ProviderRegistry, chat_completion
 from .tui import (
     DEFAULT_COLS,
@@ -110,25 +111,47 @@ from .tui import (
 
 PROJECT_ORCHESTRATOR_DEFAULT = "freebuff"
 PROJECT_TASK_MIN_PROVIDERS = 3
+PROJECT_TASK_TEST_FAILURE_LIMIT = 3
 
-PROJECT_PLAN_SYSTEM_PROMPT = (
-    "You are the orchestrator for a software project. Turn the user's goal into a short, "
-    "concrete plan and a list of small, self-contained tasks. Each task will be delegated "
-    "to a lower-effort worker model that cannot see this conversation, so put all needed "
-    "context in the task prompt. Use as many focused tasks as the goal needs. Use roles from: general, researcher, "
-    "reviewer, coder, planner, critic, summarizer. Reply with only a JSON object in this "
-    'shape: {"summary": "short plan overview", "tasks": [{"title": "short task title", '
-    '"prompt": "complete instructions for the worker", "role": "coder", "fileMode": "write", '
-    '"files": ["relative/path"], "dependsOn": []}]}\n'
-    "Rules:\n"
-    "- fileMode is \"none\" when the task needs no files, \"read\" when it only reads files, "
-    "and \"write\" when it modifies files.\n"
-    "- files lists relative file or folder paths the task will write (for write) or read (for read). "
-    "An empty files list on a write task may touch any file in the project.\n"
-    "- dependsOn lists 1-based task numbers that must finish first. Order tasks that touch the "
-    "same path with dependsOn. Read-only and no-file tasks can run in parallel.\n"
-    "- Independent tasks with non-overlapping write paths may run at the same time."
-)
+
+def project_plan_system_prompt(min_agents: int, max_agents: int) -> str:
+    """System prompt for the project orchestrator that drafts a reviewable plan."""
+    return (
+        "You are the orchestrator for a software project. Turn the user's goal into a "
+        "detailed markdown plan document and a list of small, self-contained tasks. "
+        "Each task will be delegated to a lower-effort worker model that cannot see "
+        "this conversation, so put all needed context in the task prompt. Use as many "
+        "focused tasks as the goal needs. Use roles from: general, researcher, reviewer, "
+        "coder, planner, critic, summarizer. Reply with only a JSON object in this shape: "
+        '{"document": "detailed markdown plan document with Request, Requirements, '
+        'Steps and Verification sections", "summary": "short plan overview", '
+        '"requirements": ["plan requirement"], '
+        '"tests": [{"name": "plan check", "command": "shell command", "requirement": 1}], '
+        '"tasks": [{"title": "short task title", "prompt": "complete instructions for the worker", '
+        '"role": "coder", "fileMode": "write", "files": ["relative/path"], '
+        '"dependsOn": [], "requirements": ["task requirement"], '
+        '"tests": [{"name": "task check", "command": "shell command", "requirement": 1}]}]}\n'
+        "Rules:\n"
+        "- document must be a detailed markdown plan document that restates the request and "
+        "lists the steps the orchestrator will take.\n"
+        "- requirements must be non-empty checkable statements and tests must prove them. "
+        "Every plan requirement and every task requirement needs at least one test; a test "
+        "has name, command (or use type 'answer' for a non-empty worker result) and an "
+        "optional 1-based requirement number.\n"
+        "- fileMode is \"none\" when the task needs no files, \"read\" when it only reads files, "
+        "and \"write\" when it modifies files.\n"
+        "- files lists relative file or folder paths the task will write (for write) or read (for read). "
+        "An empty files list on a write task may touch any file in the project.\n"
+        "- dependsOn lists 1-based task numbers that must finish first. Order tasks that touch the "
+        "same path with dependsOn. Read-only and no-file tasks can run in parallel.\n"
+        "- Independent tasks with non-overlapping write paths may run at the same time.\n"
+        f"- Aim for a swarm of {min_agents} to {max_agents} worker agents running in parallel "
+        "when the goal allows it. Split the work into many small independent tasks.\n"
+        "- Task tests run in the project folder after the worker finishes. If a task fails its "
+        "tests, it restarts from scratch. If it fails its tests 3 times in a row, the task and "
+        "the tasks it depends on restart from scratch. Provider failures do not count as test "
+        "failures."
+    )
 
 PROJECT_TASK_SYSTEM_NOTE = (
     "You are a worker agent for a project orchestrated by FreeHive. Complete the assigned "
@@ -317,6 +340,62 @@ class Connection:
 # ---------------------------------------------------------------------------
 
 
+def usage_report(service_or_metrics: Any = None) -> dict[str, Any]:
+    """Return the metrics usage report for a Service or MetricsStore."""
+    metrics = getattr(service_or_metrics, "metrics", service_or_metrics)
+    if metrics is not None and hasattr(metrics, "usage_report"):
+        return metrics.usage_report()
+    return {
+        "summary": {},
+        "by_key": {},
+        "by_provider": {},
+        "by_model": {},
+        "by_agent": {},
+        "errors": {},
+    }
+
+
+def route_call(
+    registry: Any,
+    service: Any = None,
+    metrics: Any = None,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    role: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Assemble a scored route choice for a provider/model selection."""
+    provider_n = str(provider or "").strip().lower() or None
+    model_n = str(model or "").strip() or None
+    if provider_n and model_n:
+        return {"provider": provider_n, "model": model_n, "score": 0.5, "targets": []}
+    targets: list[dict[str, Any]] = []
+    if registry is not None and hasattr(registry, "ordered_ids"):
+        for pid in registry.ordered_ids():
+            if provider_n and pid != provider_n:
+                continue
+            info = registry.get(pid) if hasattr(registry, "get") else {}
+            info = info or {}
+            if not info.get("enabled"):
+                continue
+            if role and info.get("roles") and role not in info["roles"]:
+                continue
+            targets.append(
+                {
+                    "provider": pid,
+                    "model": model_n or info.get("default_model") or "",
+                    "score": 0.5,
+                }
+            )
+    result: dict[str, Any] = {"targets": targets, "score": 0.5}
+    if provider_n:
+        result["provider"] = provider_n
+    if model_n:
+        result["model"] = model_n
+    return result
+
+
 class ActiveRun:
     def __init__(self, run: dict[str, Any], instance: dict[str, Any], timeout: float) -> None:
         self.run_id: str = run["id"]
@@ -366,7 +445,12 @@ class Service:
         self.db = Database(str(db_path()))
         with suppress(OSError):
             os.chmod(db_path(), 0o600)
+        self.metrics = MetricsStore(self.db)
         self.registry = ProviderRegistry(cfg)
+        try:
+            self._reconcile_metric_keys()
+        except Exception as exc:
+            self.log.warning("metrics key reconciliation failed: %s", exc)
         for warning in self.registry.warnings:
             self.log.warning("provider config: %s", warning)
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -394,7 +478,13 @@ class Service:
         self.plan_active: dict[str, dict[str, asyncio.Task[None]]] = {}
         self.plan_wakeups: dict[str, asyncio.Event] = {}
         self.project_approvals: dict[str, asyncio.Future[bool]] = {}
+        self.plan_reviews: dict[str, dict[str, asyncio.Task[None]]] = {}
+        self.agent_activity: dict[str, dict[str, dict[str, Any]]] = {}
         self.restart_required: list[str] = []
+        self._web_startup = {
+            "web_host": str(cfg.get("web_host") or "127.0.0.1"),
+            "web_port": int(cfg.get("web_port", 8787)),
+        }
         self._shutdown_event: asyncio.Event | None = None
         self.web_server: Any | None = None
         self.web_thread: threading.Thread | None = None
@@ -981,9 +1071,64 @@ class Service:
             "provider_order": list(self.cfg.get("provider_order") or []),
             "delegate_timeout": self.cfg["delegate_timeout"],
             "delegate_concurrency": self.cfg["delegate_concurrency"],
+            "swarm_min_agents": int(self.cfg.get("swarm_min_agents") or 4),
+            "swarm_max_agents": int(self.cfg.get("swarm_max_agents") or 12),
+            "project_task_timeout": float(self.cfg.get("project_task_timeout") or 3600.0),
+            "project_task_provider_attempts": self._provider_attempt_limit(),
+            "project_task_test_failure_limit": self._task_test_failure_limit(),
+            "review_max_restarts": self._review_max_restarts(),
             "provider_timeout": self.cfg["provider_timeout"],
             "projects_root": str(self._projects_root()),
+            "web_host": str(self.cfg.get("web_host") or "127.0.0.1"),
+            "web_port": int(self.cfg.get("web_port", 8787)),
         }
+
+    def _swarm_range(self) -> tuple[int, int]:
+        try:
+            minimum = max(1, int(self.cfg.get("swarm_min_agents") or 4))
+        except (TypeError, ValueError):
+            minimum = 4
+        try:
+            maximum = max(1, int(self.cfg.get("swarm_max_agents") or 12))
+        except (TypeError, ValueError):
+            maximum = 12
+        if minimum > maximum:
+            minimum, maximum = maximum, minimum
+        return minimum, maximum
+
+    def _task_timeout(self) -> float:
+        try:
+            timeout = float(self.cfg.get("project_task_timeout") or 3600.0)
+        except (TypeError, ValueError):
+            timeout = 3600.0
+        if not math.isfinite(timeout) or timeout <= 0:
+            timeout = 3600.0
+        return timeout
+
+    def _provider_attempt_limit(self) -> int:
+        cfg = getattr(self, "cfg", None) or {}
+        try:
+            value = int(cfg.get("project_task_provider_attempts") or PROJECT_TASK_MIN_PROVIDERS)
+        except (TypeError, ValueError):
+            value = PROJECT_TASK_MIN_PROVIDERS
+        return min(20, max(1, value))
+
+    def _task_test_failure_limit(self) -> int:
+        cfg = getattr(self, "cfg", None) or {}
+        try:
+            value = int(cfg.get("project_task_test_failure_limit") or PROJECT_TASK_TEST_FAILURE_LIMIT)
+        except (TypeError, ValueError):
+            value = PROJECT_TASK_TEST_FAILURE_LIMIT
+        return min(20, max(1, value))
+
+    def _review_max_restarts(self) -> int:
+        cfg = getattr(self, "cfg", None) or {}
+        default = int(review_restart.DEFAULT_MAX_RESTARTS)
+        try:
+            value = int(cfg.get("review_max_restarts") or default)
+        except (TypeError, ValueError):
+            value = default
+        return min(20, max(1, value))
 
     def _documents_dir(self) -> Path:
         return Path(os.path.realpath(str(Path.home() / "Documents")))
@@ -1012,8 +1157,16 @@ class Service:
                 "provider_order": list(self.cfg.get("provider_order") or []),
                 "delegate_timeout": float(self.cfg["delegate_timeout"]),
                 "delegate_concurrency": int(self.cfg["delegate_concurrency"]),
+                "swarm_min_agents": int(self.cfg.get("swarm_min_agents") or 4),
+                "swarm_max_agents": int(self.cfg.get("swarm_max_agents") or 12),
+                "project_task_timeout": float(self.cfg.get("project_task_timeout") or 3600.0),
+                "project_task_provider_attempts": self._provider_attempt_limit(),
+                "project_task_test_failure_limit": self._task_test_failure_limit(),
+                "review_max_restarts": self._review_max_restarts(),
                 "provider_timeout": float(self.cfg["provider_timeout"]),
                 "backend": self.cfg["backend"],
+                "web_host": str(self.cfg.get("web_host") or "127.0.0.1"),
+                "web_port": int(self.cfg.get("web_port", 8787)),
             },
             "config_file": str(config_file_path()),
             "data_dir": str(data_dir()),
@@ -1088,8 +1241,16 @@ class Service:
             "provider_order",
             "delegate_timeout",
             "delegate_concurrency",
+            "swarm_min_agents",
+            "swarm_max_agents",
+            "project_task_timeout",
+            "project_task_provider_attempts",
+            "project_task_test_failure_limit",
+            "review_max_restarts",
             "provider_timeout",
             "backend",
+            "web_host",
+            "web_port",
         )
         raw = params.get("settings") if isinstance(params.get("settings"), dict) else params
         ignored = {
@@ -1145,9 +1306,54 @@ class Service:
             updates["delegate_concurrency"] = self._setting_int(
                 raw.get("delegate_concurrency"), "delegate_concurrency", 1
             )
+        if "swarm_min_agents" in raw:
+            updates["swarm_min_agents"] = self._setting_int(
+                raw.get("swarm_min_agents"), "swarm_min_agents", 1
+            )
+        if "swarm_max_agents" in raw:
+            updates["swarm_max_agents"] = self._setting_int(
+                raw.get("swarm_max_agents"), "swarm_max_agents", 1
+            )
+        if "project_task_timeout" in raw:
+            updates["project_task_timeout"] = self._setting_float(
+                raw.get("project_task_timeout"), "project_task_timeout"
+            )
         if "provider_timeout" in raw:
             updates["provider_timeout"] = self._setting_float(
                 raw.get("provider_timeout"), "provider_timeout"
+            )
+        for key, label in (
+            ("project_task_provider_attempts", "provider attempts per task"),
+            ("project_task_test_failure_limit", "test failures before a full restart"),
+            ("review_max_restarts", "max reviewer restarts per task"),
+        ):
+            if key in raw:
+                parsed = self._setting_int(raw.get(key), label, 1)
+                if parsed > 20:
+                    raise RpcError(f"{label} must be at most 20", EXIT_USAGE, "invalid_params")
+                updates[key] = parsed
+        if "web_host" in raw:
+            value = raw.get("web_host")
+            if not isinstance(value, str) or not value.strip() or any(ch.isspace() for ch in value.strip()):
+                raise RpcError(
+                    "web_host must be a hostname or IP address", EXIT_USAGE, "invalid_params"
+                )
+            updates["web_host"] = value.strip()
+        if "web_port" in raw:
+            try:
+                port = self._setting_int(raw.get("web_port"), "web_port", 0)
+            except RpcError:
+                raise
+            if port > 65535:
+                raise RpcError("web_port must be between 0 and 65535", EXIT_USAGE, "invalid_params")
+            updates["web_port"] = port
+        new_min = updates.get("swarm_min_agents", self.cfg.get("swarm_min_agents", 4))
+        new_max = updates.get("swarm_max_agents", self.cfg.get("swarm_max_agents", 12))
+        if int(new_max) < int(new_min):
+            raise RpcError(
+                "swarm_max_agents must be greater than or equal to swarm_min_agents",
+                EXIT_USAGE,
+                "invalid_params",
             )
         if "default_provider" in raw:
             value = raw.get("default_provider")
@@ -1202,6 +1408,7 @@ class Service:
                 saved_config = str(update_config_file(updates))
             except OSError as exc:
                 raise RpcError(f"could not save settings: {exc}", EXIT_ERROR, "settings_error") from exc
+            restart_keys = ("backend", "web_host", "web_port")
             for key, value in updates.items():
                 if key == "backend":
                     if value != self.cfg["backend"]:
@@ -1213,6 +1420,15 @@ class Service:
                             self.restart_required.remove("backend")
                     continue
                 self.cfg[key] = value
+                if key in restart_keys:
+                    changed = value != self._web_startup.get(key)
+                    if changed:
+                        if key not in self.restart_required:
+                            self.restart_required.append(key)
+                        restart_required.append(key)
+                    else:
+                        with suppress(ValueError):
+                            self.restart_required.remove(key)
             if "delegate_concurrency" in updates:
                 self.delegate_sem = asyncio.Semaphore(max(1, int(self.cfg["delegate_concurrency"])))
             if "provider_order" in updates:
@@ -2023,6 +2239,156 @@ class Service:
             {"available": [option["id"] for option in self._project_orchestrator_options()]},
         )
 
+    # -- metrics -----------------------------------------------------------
+
+    @staticmethod
+    def _metric_text(value: Any) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
+    def _reconcile_metric_keys(self) -> None:
+        present: list[tuple[str, str | None, str]] = []
+        for pid in self.registry.ordered_ids():
+            provider = self.registry.get(pid) or {}
+            try:
+                creds = self.registry.credentials(pid)
+            except Exception:
+                creds = []
+            for cred in creds:
+                key = cred.get("key")
+                if key:
+                    present.append((pid, cred.get("name"), str(key)))
+            if provider.get("keyless"):
+                continue
+        amp_key = keychain.get_keychain_key("amp")
+        if amp_key:
+            present.append(("amp", "default", amp_key))
+        self.metrics.reconcile_keys(present)
+
+    def _resolve_metric_key_id(
+        self,
+        provider: str | None,
+        account: str | None = None,
+        api_key: str | None = None,
+        source: str = "run",
+    ) -> str | None:
+        provider_n = self._metric_text(provider)
+        if not provider_n or not api_key:
+            return None
+        source_n = source if source in ALLOWED_CALL_SOURCES else "run"
+        try:
+            return self.metrics.register_key(
+                provider_n,
+                account or "default",
+                str(api_key),
+                source_n,
+            )
+        except Exception:
+            return None
+
+    def _metric_event_identity(
+        self,
+        source: str,
+        *,
+        project: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        role: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "source": source if source in ALLOWED_CALL_SOURCES else "run",
+            "project": self._metric_text(project),
+            "task_id": self._metric_text(task_id),
+            "run_id": self._metric_text(run_id),
+            "role": self._metric_text(role),
+        }
+
+    def _record_model_call_metric(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        account: str | None = None,
+        api_key: str | None = None,
+        agent: str | None = None,
+        role: str | None = None,
+        source: str = "run",
+        project: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        ok: bool = True,
+        error_type: str | None = None,
+        elapsed_ms: int | None = None,
+        usage: Any = None,
+    ) -> None:
+        metrics = getattr(self, "metrics", None)
+        if metrics is None:
+            return
+        source_n = source if source in ALLOWED_CALL_SOURCES else "run"
+        key_id = self._resolve_metric_key_id(provider, account, api_key, source_n)
+        usage_data = usage if isinstance(usage, dict) else {}
+        prompt_tokens = usage_data.get("prompt_tokens") or usage_data.get("prompt")
+        completion_tokens = usage_data.get("completion_tokens") or usage_data.get("completion")
+        total_tokens = usage_data.get("total_tokens") or usage_data.get("total")
+        try:
+            metrics.record_call(
+                key_id=key_id,
+                provider=provider,
+                model=model,
+                account=account,
+                agent=agent,
+                role=role,
+                source=source_n,
+                project=project,
+                task_id=task_id,
+                run_id=run_id,
+                ok=ok,
+                error_type=error_type,
+                elapsed_ms=elapsed_ms,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+            )
+        except Exception as exc:
+            self.log.warning("could not record model call metric: %s", exc)
+
+    def _handle_metric_event(
+        self,
+        etype: str,
+        data: dict[str, Any],
+        *,
+        source: str = "run",
+        session_id: str | None = None,
+    ) -> None:
+        if etype not in ("model_call", "provider_error"):
+            return
+        provider = str(data.get("provider") or "") or None
+        model = data.get("model")
+        account = str(data.get("account") or "") or None
+        ok = data.get("ok") is not False and not data.get("error_type")
+        elapsed_raw = data.get("elapsed_ms")
+        elapsed_ms = (
+            int(elapsed_raw)
+            if isinstance(elapsed_raw, (int, float)) and not isinstance(elapsed_raw, bool)
+            else None
+        )
+        self._record_model_call_metric(
+            provider=provider,
+            model=str(model) if model else None,
+            account=account,
+            role=str(data.get("role") or "") or None,
+            source=source,
+            run_id=session_id,
+            ok=ok,
+            error_type=str(data.get("error_type") or "") or None,
+            elapsed_ms=elapsed_ms,
+            usage=data.get("usage"),
+        )
+
+    # -- project helpers ---------------------------------------------------
+
     @staticmethod
     def _project_agent_view(row: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -2035,7 +2401,122 @@ class Service:
         }
 
     @staticmethod
+    def _project_plan_payload(answer: str) -> dict[str, Any] | None:
+        """Return the JSON plan object from an orchestrator answer, or None."""
+        text = (answer or "").strip()
+        candidates = [text]
+        candidates.extend(re.findall(r"```(?:json)?\s*(.*?)```", text, re.S | re.I))
+        if "{" in text and "}" in text:
+            candidates.append(text[text.find("{") : text.rfind("}") + 1])
+        for candidate in candidates:
+            candidate = (candidate or "").strip()
+            if not candidate:
+                continue
+            try:
+                parsed = json.loads(candidate)
+            except Exception:
+                continue
+            if isinstance(parsed, dict) and isinstance(parsed.get("tasks"), list):
+                return parsed
+        return None
+
+    @staticmethod
+    def _extract_project_plan_full(
+        answer: str,
+        request: str = "",
+    ) -> tuple[str, list[str], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Parse a plan answer into summary, plan requirements, tests and tasks."""
+        text = (answer or "").strip()
+        payload = Service._project_plan_payload(answer)
+        if payload is None:
+            requirements = [verify.fallback_requirement(text or "Complete the project")]
+            return text, requirements, verify.fallback_plan_tests(requirements), []
+        summary = str(payload.get("summary") or "").strip() or text
+        raw_reqs = verify.first_field(payload, verify.REQUIREMENT_KEYS)
+        requirements = verify.normalize_requirements(raw_reqs)
+        if not requirements:
+            requirements = [verify.fallback_requirement(summary or request or "Complete the project")]
+        raw_tests = verify.first_field(payload, verify.TEST_KEYS)
+        if isinstance(raw_tests, str):
+            raw_tests = plandoc._as_test_value(raw_tests)
+        plan_tests = verify.normalize_tests(raw_tests, requirements)
+        if not plan_tests:
+            plan_tests = verify.fallback_plan_tests(requirements)
+        raw_items = list(payload.get("tasks") or [])
+        defaults = {
+            "files": payload.get("files"),
+            "fileMode": payload.get("fileMode") or payload.get("file_mode"),
+            "noFiles": payload.get("noFiles") or payload.get("no_files"),
+        }
+        tasks: list[dict[str, Any]] = []
+        raw_deps: list[Any] = []
+        for index, item in enumerate(raw_items, start=1):
+            raw_task: dict[str, Any] = {}
+            if isinstance(item, str):
+                prompt = item.strip()
+                title = prompt[:60] or f"Task {index}"
+                role = DEFAULT_ROLE
+            elif isinstance(item, dict):
+                raw_task = item
+                prompt = str(
+                    item.get("prompt") or item.get("task") or item.get("title") or ""
+                ).strip()
+                title = str(
+                    item.get("title") or item.get("name") or prompt[:60] or f"Task {index}"
+                ).strip()
+                role = str(item.get("role") or DEFAULT_ROLE).strip().lower()
+                if role not in SUBAGENT_ROLES:
+                    role = DEFAULT_ROLE
+            else:
+                continue
+            if not prompt:
+                continue
+            file_info = orchestrate.normalize_task_files(raw_task, defaults)
+            req_value = verify.first_field(raw_task, verify.REQUIREMENT_KEYS)
+            task_reqs = verify.normalize_requirements(req_value)
+            if not task_reqs:
+                task_reqs = [verify.fallback_requirement(title)]
+            test_value = verify.first_field(raw_task, verify.TEST_KEYS)
+            if isinstance(test_value, str):
+                test_value = plandoc._as_test_value(test_value)
+            task_tests = verify.normalize_tests(test_value, task_reqs)
+            if not task_tests:
+                task_tests = verify.fallback_task_tests(task_reqs)
+            tasks.append(
+                {
+                    "id": f"task_{index}",
+                    "title": title[:200],
+                    "prompt": prompt,
+                    "role": role,
+                    "status": "pending",
+                    "agent": None,
+                    "files": file_info["files"],
+                    "file_mode": file_info["file_mode"],
+                    "read_only": file_info["read_only"],
+                    "depends_on": [],
+                    "requirements": task_reqs,
+                    "tests": task_tests,
+                    "test_failures": 0,
+                    "test_restarts": 0,
+                }
+            )
+            raw_deps.append(item.get("dependsOn") if isinstance(item, dict) else None)
+        count = len(raw_items)
+        existing_ids = {str(task["id"]) for task in tasks}
+        for task, raw_dep in zip(tasks, raw_deps):
+            deps = orchestrate.normalize_dependencies(
+                raw_dep, count=count, self_id=str(task["id"])
+            )
+            task["depends_on"] = [dep for dep in deps if dep in existing_ids]
+        return summary, requirements, plan_tests, tasks
+
+    @staticmethod
     def _extract_project_plan(answer: str) -> tuple[str, list[dict[str, Any]]]:
+        summary, _requirements, _tests, tasks = Service._extract_project_plan_full(answer)
+        return summary, tasks
+
+    @staticmethod
+    def _extract_project_plan_legacy(answer: str) -> tuple[str, list[dict[str, Any]]]:
         text = (answer or "").strip()
         candidates = [text]
         candidates.extend(re.findall(r"```(?:json)?\s*(.*?)```", text, re.S | re.I))
@@ -2142,6 +2623,270 @@ class Service:
             "agents": agents,
             "plan": plan,
             "plan_status": (plan or {}).get("status"),
+            "agent_activity": self._project_agent_activity(project["name"], plan, agents),
+        }
+
+    # -- live agent internals ----------------------------------------------
+
+    def _activity_store(self, project_name: str) -> dict[str, dict[str, Any]]:
+        store = getattr(self, "agent_activity", None)
+        if store is None:
+            store = {}
+            self.agent_activity = store
+        by_project = store.setdefault(project_name, {})
+        if len(by_project) > 100:
+            oldest = sorted(
+                by_project.items(), key=lambda item: float(item[1].get("updated_ts") or 0)
+            )
+            for key, _entry in oldest[: max(0, len(by_project) - 100)]:
+                by_project.pop(key, None)
+        return by_project
+
+    def _activity_update(self, project_name: str, key: str, **fields: Any) -> dict[str, Any]:
+        now = time.time()
+        by_project = self._activity_store(project_name)
+        entry = by_project.get(key)
+        if entry is None:
+            entry = {
+                "key": key,
+                "events": [],
+                "tool_calls": [],
+                "output_parts": [],
+                "changed_files": [],
+                "attempts": [],
+                "model_calls": 0,
+                "created_at": iso_time(now),
+                "created_ts": now,
+            }
+            by_project[key] = entry
+        entry.update(fields)
+        entry["updated_at"] = iso_time(now)
+        entry["updated_ts"] = now
+        return entry
+
+    def _activity_start_task(
+        self,
+        project_name: str,
+        task: dict[str, Any],
+        *,
+        input_text: str,
+        role: str,
+        worker: dict[str, Any] | None = None,
+    ) -> None:
+        tid = str(task.get("id") or "")
+        if not tid:
+            return
+        worker = worker or {}
+        now = time.time()
+        entry = self._activity_update(
+            project_name,
+            f"task:{tid}",
+            kind="task",
+            task_id=tid,
+            title=str(task.get("title") or tid),
+            status="running",
+            phase="starting",
+            role=role,
+            agent=task.get("agent") or worker.get("name") or "",
+            agent_type=task.get("agent_type") or worker.get("agent") or "freehive",
+            worker=task.get("worker") or worker.get("name") or "",
+            provider=task.get("provider") or worker.get("provider") or "",
+            model=task.get("model") or worker.get("model") or "",
+            attempt=int(task.get("attempt") or 0),
+            input_text=input_text,
+            output_parts=[],
+            output_text="",
+            answer="",
+            current_activity="Starting worker…",
+            tool_calls=[],
+            changed_files=[],
+            error="",
+            hint="",
+            verification=None,
+            started_at=iso_time(now),
+            finished_at=None,
+            model_calls=0,
+            reset_ts=now,
+        )
+        entry["events"] = []
+        self._activity_event(
+            project_name,
+            f"task:{tid}",
+            "attempt_started",
+            f"Attempt {int(task.get('attempt') or 0) + 1} started with "
+            f"{(entry.get('agent') or entry.get('agent_type') or 'worker')}",
+        )
+
+    def _activity_event(
+        self,
+        project_name: str,
+        key: str,
+        kind: str,
+        text: str,
+        *,
+        output: str | None = None,
+        files: list[str] | None = None,
+        **data: Any,
+    ) -> None:
+        now = time.time()
+        by_project = self._activity_store(project_name)
+        entry = by_project.get(key)
+        if entry is None:
+            entry = self._activity_update(project_name, key)
+        event = {
+            "type": kind,
+            "text": str(text or "")[:4000],
+            "at": iso_time(now),
+            "ts": now,
+        }
+        for k, v in data.items():
+            if v is not None:
+                event[k] = v
+        events = entry.setdefault("events", [])
+        events.append(event)
+        if len(events) > 80:
+            del events[:-80]
+        if isinstance(text, str) and text.strip():
+            entry["current_activity"] = text.strip()[:2000]
+        if kind == "tool_call":
+            tool_calls = entry.setdefault("tool_calls", [])
+            tool_calls.append(
+                {
+                    "name": str(data.get("name") or "tool"),
+                    "input": str(data.get("input") or "")[:2000],
+                    "at": event["at"],
+                }
+            )
+            if len(tool_calls) > 60:
+                del tool_calls[:-60]
+        if output is not None and str(output).strip():
+            parts = entry.setdefault("output_parts", [])
+            parts.append(str(output))
+            combined = "\n".join(parts)
+            if len(combined) > 12000:
+                combined = combined[-12000:]
+            entry["output_text"] = combined
+        if files:
+            changed = entry.setdefault("changed_files", [])
+            for path in files:
+                if isinstance(path, str) and path and path not in changed:
+                    changed.append(path)
+        entry["updated_at"] = event["at"]
+        entry["updated_ts"] = now
+
+    @staticmethod
+    def _activity_view_entry(
+        entry: dict[str, Any],
+        *,
+        task: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        task = task or {}
+        events = entry.get("events") or []
+        tool_calls = entry.get("tool_calls") or []
+        output_text = entry.get("output_text") or ""
+        if not output_text:
+            output_text = str(entry.get("answer") or task.get("answer") or "")
+        return {
+            "key": entry.get("key"),
+            "kind": entry.get("kind") or ("task" if task else "orchestrator"),
+            "task_id": entry.get("task_id") or (str(task.get("id")) if task.get("id") is not None else None),
+            "title": entry.get("title") or task.get("title") or entry.get("task_id") or "Orchestrator",
+            "status": "restarting" if entry.get("status") == "restarting" else (task.get("status") or entry.get("status") or "pending"),
+            "phase": entry.get("phase") or "",
+            "agent": entry.get("agent") or task.get("agent") or "",
+            "agent_type": entry.get("agent_type") or task.get("agent_type") or "",
+            "worker": entry.get("worker") or task.get("worker") or "",
+            "role": entry.get("role") or task.get("role") or "",
+            "provider": task.get("provider") or entry.get("provider") or "",
+            "model": task.get("model") or entry.get("model") or "",
+            "attempt": int(task.get("attempt") or entry.get("attempt") or 0),
+            "test_failures": int(task.get("test_failures") or 0),
+            "test_restarts": int(task.get("test_restarts") or 0),
+            "restarted_dependencies": list(task.get("restarted_dependencies") or []),
+            "input": {
+                "prompt": str(task.get("prompt") or entry.get("input_text") or ""),
+                "full_prompt": str(entry.get("input_text") or task.get("prompt") or ""),
+                "requirements": list(task.get("requirements") or []),
+                "tests": list(task.get("tests") or []),
+                "review_feedback": list(task.get("review_feedback") or []),
+                "depends_on": list(task.get("depends_on") or []),
+            },
+            "output": {
+                "current": entry.get("current_activity") or "",
+                "text": output_text,
+                "answer": str(task.get("answer") or entry.get("answer") or ""),
+            },
+            "internals": {
+                "events": events,
+                "tool_calls": tool_calls,
+                "changed_files": list(entry.get("changed_files") or task.get("changed_files") or []),
+                "attempts": list(entry.get("attempts") or task.get("attempts") or []),
+                "usage": entry.get("usage"),
+                "model_calls": int(entry.get("model_calls") or 0),
+                "verification": task.get("verification") or entry.get("verification"),
+                "error": str(task.get("error") or entry.get("error") or ""),
+                "hint": str(task.get("hint") or entry.get("hint") or ""),
+                "started_at": entry.get("started_at") or task.get("started_at"),
+                "finished_at": entry.get("finished_at") or task.get("finished_at"),
+                "elapsed_ms": task.get("elapsed_ms"),
+                "updated_at": entry.get("updated_at"),
+                "review_feedback_history": list(task.get("review_feedback_history") or []),
+            },
+        }
+
+    def _project_agent_activity(
+        self,
+        project_name: str,
+        plan: dict[str, Any] | None,
+        agents: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        store = (getattr(self, "agent_activity", None) or {}).get(project_name, {})
+        now = time.time()
+        entries: list[tuple[int, int, dict[str, Any]]] = []
+        orch = store.get("orchestrator")
+        plan_status = str((plan or {}).get("status") or "")
+        if orch and (
+            orch.get("status") == "running"
+            or plan_status == "planning"
+            or now - float(orch.get("updated_ts") or 0) < 900
+        ):
+            entries.append((0, 0, self._activity_view_entry(orch)))
+        tasks = plan.get("tasks") if isinstance((plan or {}).get("tasks"), list) else []
+        priority = {
+            "running": 0,
+            "failed": 1,
+            "cancelled": 2,
+            "skipped": 3,
+            "pending": 4,
+            "succeeded": 5,
+        }
+        for index, task in enumerate(tasks):
+            if not isinstance(task, dict):
+                continue
+            tid = str(task.get("id") or "")
+            act = store.get(f"task:{tid}") or {
+                "key": f"task:{tid}",
+                "kind": "task",
+                "task_id": tid,
+                "title": task.get("title") or tid,
+                "status": task.get("status") or "pending",
+                "role": task.get("role") or "",
+                "events": [],
+                "tool_calls": [],
+                "output_parts": [],
+                "changed_files": [],
+                "attempts": [],
+                "model_calls": 0,
+            }
+            view = self._activity_view_entry(act, task=task)
+            entries.append((priority.get(str(view.get("status") or ""), 6), index + 1, view))
+        entries.sort(key=lambda item: (item[0], item[1]))
+        views = [item[2] for item in entries]
+        working = sum(1 for item in views if item.get("status") == "running")
+        return {
+            "generated_at": iso_time(now),
+            "working": working,
+            "entries": views,
         }
 
     @staticmethod
@@ -2526,8 +3271,17 @@ class Service:
         self._remove_plan_context_files(self._decode_project_plan(project.get("plan")))
         now = time.time()
         plan: dict[str, Any] = {
-            "status": "running",
+            "status": "planning",
+            "request": display_goal,
             "goal": display_goal,
+            "document": "",
+            "revisions": 0,
+            "requirements": [],
+            "tests": [],
+            "test_failures": 0,
+            "test_restarts": 0,
+            "verification": None,
+            "updated_at": iso_time(now),
             "plan_path": selected_plan["path"] if selected_plan else None,
             "plan_file": (
                 {
@@ -2563,6 +3317,142 @@ class Service:
             "started": True,
         }
 
+    async def rpc_project_plan_update(self, params: dict[str, Any], conn: Connection) -> dict[str, Any]:
+        project_name = self._require_string(params, "project", "project name").strip()
+        project = self.db.get_project(project_name)
+        if project is None:
+            raise RpcError(f"project '{project_name}' not found", EXIT_NOT_FOUND, "not_found")
+        running = self.plan_tasks.get(project_name)
+        if running is not None and not running.done():
+            raise RpcError(
+                f"project '{project_name}' is still planning; wait for the plan document to finish",
+                EXIT_ERROR,
+                "project_busy",
+            )
+        plan = self._decode_project_plan(project.get("plan"))
+        if plan is None:
+            raise RpcError(f"project '{project_name}' has no plan to edit", EXIT_ERROR, "no_plan")
+        status = str(plan.get("status") or "").strip().lower()
+        if status not in ("awaiting_approval", "draft", "failed"):
+            raise RpcError(
+                f"plan cannot be edited in status '{status or 'unknown'}'",
+                EXIT_ERROR,
+                "invalid_task_state",
+            )
+        try:
+            updated = plandoc.apply_plan_edits(plan, params)
+        except ValueError as exc:
+            raise RpcError(str(exc), EXIT_USAGE, "invalid_params") from exc
+        now = time.time()
+        updated["updated_at"] = iso_time(now)
+        self.db.set_project_plan(project_name, updated, now)
+        return {
+            "saved": True,
+            "project": self._project_view(self.db.get_project(project_name) or project),
+        }
+
+    async def rpc_project_plan_revise(self, params: dict[str, Any], conn: Connection) -> dict[str, Any]:
+        project_name = self._require_string(params, "project", "project name").strip()
+        project = self.db.get_project(project_name)
+        if project is None:
+            raise RpcError(f"project '{project_name}' not found", EXIT_NOT_FOUND, "not_found")
+        running = self.plan_tasks.get(project_name)
+        if running is not None and not running.done():
+            raise RpcError(
+                f"project '{project_name}' is still planning; wait for the plan document to finish",
+                EXIT_ERROR,
+                "project_busy",
+            )
+        plan = self._decode_project_plan(project.get("plan"))
+        if plan is None:
+            raise RpcError(f"project '{project_name}' has no plan to revise", EXIT_ERROR, "no_plan")
+        status = str(plan.get("status") or "").strip().lower()
+        if status not in ("awaiting_approval", "draft", "failed"):
+            raise RpcError(
+                f"plan cannot be revised in status '{status or 'unknown'}'",
+                EXIT_ERROR,
+                "invalid_task_state",
+            )
+        feedback_raw = (
+            params.get("feedback")
+            if params.get("feedback") is not None
+            else (params.get("instructions") if params.get("instructions") is not None else params.get("message"))
+        )
+        feedback = feedback_raw.strip() if isinstance(feedback_raw, str) else ""
+        if not feedback:
+            raise RpcError(
+                "feedback is required to revise the plan", EXIT_USAGE, "invalid_params"
+            )
+        now = time.time()
+        plan["status"] = "planning"
+        plan["error"] = None
+        plan["hint"] = None
+        plan["updated_at"] = iso_time(now)
+        self.db.set_project_plan(project_name, plan, now)
+        self.plan_states[project_name] = plan
+        self._launch_plan_task(
+            project_name,
+            self._run_project_plan_revision(project_name, plan, feedback, now),
+        )
+        return {
+            "revising": True,
+            "started": True,
+            "project": self._project_view(self.db.get_project(project_name) or project),
+        }
+
+    async def rpc_project_plan_approve(self, params: dict[str, Any], conn: Connection) -> dict[str, Any]:
+        project_name = self._require_string(params, "project", "project name").strip()
+        project = self.db.get_project(project_name)
+        if project is None:
+            raise RpcError(f"project '{project_name}' not found", EXIT_NOT_FOUND, "not_found")
+        running = self.plan_tasks.get(project_name)
+        if running is not None and not running.done():
+            raise RpcError(
+                f"project '{project_name}' already has a plan in progress",
+                EXIT_ERROR,
+                "project_busy",
+            )
+        plan = self._decode_project_plan(project.get("plan"))
+        if plan is None:
+            raise RpcError(f"project '{project_name}' has no plan to approve", EXIT_ERROR, "no_plan")
+        status = str(plan.get("status") or "").strip().lower()
+        if status not in ("awaiting_approval", "draft", "failed"):
+            raise RpcError(
+                f"plan cannot be approved in status '{status or 'unknown'}'",
+                EXIT_ERROR,
+                "invalid_task_state",
+            )
+        try:
+            approved = plandoc.validate_plan(plan)
+        except ValueError as exc:
+            raise RpcError(str(exc), EXIT_USAGE, "invalid_params") from exc
+        now = time.time()
+        approved["status"] = "running"
+        approved["error"] = None
+        approved["hint"] = None
+        approved["started_at"] = iso_time(now)
+        approved["finished_at"] = None
+        approved["elapsed_ms"] = None
+        approved["approved_at"] = iso_time(now)
+        approved["updated_at"] = iso_time(now)
+        approved["test_failures"] = 0
+        approved["test_restarts"] = 0
+        approved["verification"] = None
+        approved.pop("_cancel_reason", None)
+        approved_request = str(approved.get("request") or approved.get("goal") or "").strip()
+        approved["request"] = approved_request
+        approved["goal"] = approved_request
+        self.db.set_project_plan(project_name, approved, now)
+        self.plan_states[project_name] = approved
+        self._launch_plan_task(
+            project_name,
+            self._resume_project_plan(project_name, approved, approved_request, now),
+        )
+        return {
+            "approved": True,
+            "project": self._project_view(self.db.get_project(project_name) or project),
+        }
+
     def _launch_plan_task(self, project_name: str, coro: Any) -> asyncio.Task[None]:
         run_task = asyncio.create_task(coro)
         self.plan_tasks[project_name] = run_task
@@ -2594,11 +3484,35 @@ class Service:
         return selected
 
     @staticmethod
-    def _reset_plan_task(task: dict[str, Any]) -> None:
+    def _plan_dependency_ids(tasks: list[dict[str, Any]], seed_ids: set[str]) -> set[str]:
+        """Return seed task ids plus every transitive task they depend on."""
+        by_id = {
+            str(task.get("id")): task
+            for task in tasks
+            if isinstance(task, dict) and task.get("id") is not None
+        }
+        selected = {tid for tid in seed_ids if tid in by_id}
+        stack = list(selected)
+        while stack:
+            tid = stack.pop()
+            task = by_id.get(tid) or {}
+            for raw_dep in task.get("depends_on") or []:
+                dep = str(raw_dep)
+                if dep in by_id and dep not in selected:
+                    selected.add(dep)
+                    stack.append(dep)
+        return selected
+
+    @staticmethod
+    def _reset_plan_task(
+        task: dict[str, Any],
+        *,
+        complete: bool = False,
+        fresh_counters: bool = False,
+    ) -> None:
         task["attempt"] = int(task.get("attempt") or 0) + 1
         task["status"] = "pending"
-        # Keep "continuation" so retries of a failed task continue its prior work.
-        for key in (
+        keys = [
             "agent",
             "agent_type",
             "worker",
@@ -2615,8 +3529,17 @@ class Service:
             "finished_at",
             "retries",
             "fatal",
-        ):
+            "restarts",
+        ]
+        if complete:
+            keys.extend(["restarted_dependencies", "phase"])
+        for key in keys:
             task.pop(key, None)
+        if complete:
+            task.pop("continuation", None)
+        if fresh_counters:
+            for key in ("verification", "test_failures", "test_restarts"):
+                task.pop(key, None)
 
     @staticmethod
     def _remove_plan_context_files(plan: dict[str, Any] | None) -> None:
@@ -2644,6 +3567,284 @@ class Service:
                 continue
             with suppress(OSError):
                 path.unlink()
+
+    async def _apply_review_restarts(
+        self,
+        project_name: str,
+        plan: dict[str, Any],
+        restarts: Any,
+        *,
+        review_id: str | None = None,
+    ) -> dict[str, Any]:
+        tasks = plan.get("tasks") if isinstance(plan.get("tasks"), list) else []
+        prepared = review_restart.prepare_review_restarts(
+            tasks, restarts, max_restarts=self._review_max_restarts()
+        )
+        for rejected in prepared.get("rejected") or []:
+            self.log.warning("Rejected restart directive: %s", rejected)
+        if not prepared.get("accepted"):
+            return {
+                "restarted": [],
+                "accepted": [],
+                "feedback": {},
+                "rejected": list(prepared.get("rejected") or []),
+                "reopened": False,
+                "review_id": review_id,
+            }
+        review_restart.apply_review_feedback(
+            tasks,
+            prepared["feedback"],
+            source="reviewer",
+            count_restart=True,
+            max_restarts=self._review_max_restarts(),
+        )
+        old_status = str(plan.get("status") or "")
+        now = time.time()
+        by_id = {
+            str(task.get("id")): task
+            for task in tasks
+            if isinstance(task, dict) and task.get("id") is not None
+        }
+        active = self.plan_active.get(project_name) or {}
+        for tid in prepared["targets"]:
+            target = by_id.get(tid)
+            if target is None:
+                continue
+            self._remove_plan_context_files({"tasks": [target]})
+            atask = active.get(tid)
+            if atask is not None and not atask.done() and atask is not asyncio.current_task():
+                atask.cancel()
+            self._reset_plan_task(target, complete=True)
+            target["restarted_by_review"] = True
+            if review_id:
+                target["restarted_by_review_id"] = review_id
+            self._activity_update(
+                project_name,
+                f"task:{tid}",
+                status="pending",
+                phase="restarting",
+                current_activity="Restarted by reviewer; waiting to run again.",
+            )
+            self._activity_event(
+                project_name,
+                f"task:{tid}",
+                "review_restart",
+                "Task restarted by reviewer" + (f" ({review_id})" if review_id else ""),
+            )
+        plan["status"] = "running"
+        plan["error"] = None
+        plan["hint"] = None
+        if old_status in ("succeeded", "failed"):
+            plan["finished_at"] = None
+            plan["elapsed_ms"] = None
+            plan["verification"] = None
+        self.db.set_project_plan(project_name, plan, now)
+        running = old_status == "running" and project_name in self.plan_active
+        if running:
+            wake = self.plan_wakeups.get(project_name)
+            if wake is not None:
+                wake.set()
+            return {
+                "restarted": prepared["targets"],
+                "accepted": prepared["accepted"],
+                "feedback": prepared["feedback"],
+                "rejected": list(prepared.get("rejected") or []),
+                "reopened": False,
+                "review_id": review_id,
+            }
+        if old_status in ("running", "succeeded", "failed") and not running:
+            project = self.db.get_project(project_name)
+            if project:
+                self.plan_states[project_name] = plan
+                goal = str(plan.get("goal") or plan.get("request") or "")
+                with suppress(Exception):
+                    planned = self.plan_tasks.get(project_name)
+                    if planned is not None and not planned.done():
+                        planned.cancel()
+                launched = self._launch_plan_task(
+                    project_name,
+                    self._resume_project_plan(project_name, plan, goal, now),
+                )
+                if asyncio.iscoroutine(launched):
+                    await launched
+                return {
+                    "restarted": prepared["targets"],
+                    "accepted": prepared["accepted"],
+                    "feedback": prepared["feedback"],
+                    "rejected": list(prepared.get("rejected") or []),
+                    "reopened": True,
+                    "review_id": review_id,
+                }
+        return {
+            "restarted": prepared["targets"],
+            "accepted": prepared["accepted"],
+            "feedback": prepared["feedback"],
+            "rejected": list(prepared.get("rejected") or []),
+            "reopened": False,
+            "review_id": review_id,
+        }
+
+    async def rpc_project_task_review(self, params: dict[str, Any], conn: Connection) -> dict[str, Any]:
+        project_name = self._require_string(params, "project", "project name").strip()
+        project = self.db.get_project(project_name)
+        if project is None:
+            raise RpcError(f"project '{project_name}' not found", EXIT_NOT_FOUND, "not_found")
+        task_raw = params.get("task") if params.get("task") is not None else params.get("task_id")
+        task_id = task_raw.strip() if isinstance(task_raw, str) and task_raw.strip() else None
+        status_filter = params.get("status")
+        if status_filter is not None and not isinstance(status_filter, str):
+            raise RpcError("status must be text", EXIT_USAGE, "invalid_params")
+        try:
+            limit = max(1, min(200, int(params.get("limit") or 50)))
+        except (TypeError, ValueError):
+            limit = 50
+        metrics = getattr(self, "metrics", None)
+        if not params.get("run"):
+            rows = []
+            if metrics is not None:
+                rows = metrics.list_reviews(
+                    project=project_name,
+                    task_id=task_id,
+                    status=status_filter,
+                    limit=limit,
+                )
+            return {"project": project_name, "reviews": rows}
+        if not task_id:
+            raise RpcError("task is required to run a review", EXIT_USAGE, "invalid_params")
+        plan = self.plan_states.get(project_name)
+        if plan is None:
+            plan = self._decode_project_plan(project.get("plan"))
+        if plan is None:
+            raise RpcError(f"project '{project_name}' has no plan to review", EXIT_ERROR, "no_plan")
+        tasks = plan.get("tasks") if isinstance(plan.get("tasks"), list) else []
+        task = next(
+            (item for item in tasks if isinstance(item, dict) and str(item.get("id")) == task_id),
+            None,
+        )
+        if task is None:
+            raise RpcError(
+                f"task '{task_id}' not found in project '{project_name}'",
+                EXIT_NOT_FOUND,
+                "not_found",
+            )
+        if metrics is None:
+            raise RpcError("metrics store is not available", EXIT_ERROR, "project_error")
+        attempt_no = int(task.get("attempt") or 0)
+        worker_provider = task.get("provider")
+        worker_model = task.get("model")
+        worker_account = task.get("account")
+        worker_agent = task.get("agent") or task.get("worker") or task.get("agent_type")
+        review = metrics.create_review(
+            project=project_name,
+            task_id=task_id,
+            task_attempt=attempt_no,
+            worker_provider=worker_provider,
+            worker_model=worker_model,
+            worker_account=worker_account,
+            worker_agent=worker_agent,
+            reviewer_provider=params.get("provider") or params.get("reviewer_provider"),
+            reviewer_model=params.get("model") or params.get("reviewer_model"),
+        )
+        review_id = str(review["id"])
+        messages = reviews.build_review_messages(
+            str(plan.get("request") or plan.get("goal") or ""),
+            str(task.get("title") or task_id),
+            str(task.get("prompt") or ""),
+            str(task.get("answer") or ""),
+            task.get("changed_files") or [],
+            {
+                "task_id": task_id,
+                "attempt": attempt_no,
+                "role": task.get("role"),
+                "agent": task.get("agent"),
+                "agent_type": task.get("agent_type"),
+                "worker": task.get("worker"),
+                "provider": worker_provider,
+                "model": worker_model,
+                "account": worker_account,
+                "retries": task.get("retries"),
+            },
+            plan_requirements=plan.get("requirements"),
+            plan_document=plan.get("document"),
+            tasks=tasks,
+        )
+        delegate_params: dict[str, Any] = {
+            "prompt": messages[1]["content"],
+            "role": "reviewer",
+            "system": reviews.REVIEW_SYSTEM_PROMPT,
+            "timeout": float(params.get("timeout") or self.cfg.get("delegate_timeout") or 120.0),
+        }
+        if params.get("provider") or params.get("reviewer_provider"):
+            delegate_params["provider"] = params.get("provider") or params.get("reviewer_provider")
+        if params.get("model") or params.get("reviewer_model"):
+            delegate_params["model"] = params.get("model") or params.get("reviewer_model")
+        reviewer_agent = "freehive"
+        try:
+            result = await self.rpc_delegate_run(
+                delegate_params, conn, limit_concurrency=False
+            )
+            answer = str(result.get("answer") or "")
+            parsed = reviews.parse_review_response(answer)
+            restarts = parsed.pop("restarts", [])
+            updated = metrics.finish_review(
+                review_id,
+                status="completed",
+                correctness=parsed.get("correctness"),
+                completeness=parsed.get("completeness"),
+                instruction_following=parsed.get("instruction_following"),
+                overall=parsed.get("overall"),
+                verdict=parsed.get("verdict"),
+                summary=parsed.get("summary"),
+                issues=parsed.get("issues"),
+                raw=parsed,
+                reviewer_provider=result.get("provider"),
+                reviewer_model=result.get("model"),
+                reviewer_account=result.get("account"),
+                reviewer_agent=reviewer_agent,
+            )
+            restart_result: dict[str, Any] = {
+                "restarted": [],
+                "accepted": [],
+                "feedback": {},
+                "rejected": [],
+                "reopened": False,
+                "review_id": review_id,
+            }
+            if restarts:
+                restart_result = await self._apply_review_restarts(
+                    project_name, plan, restarts, review_id=review_id
+                )
+            return {
+                "project": project_name,
+                "run": True,
+                "review": updated,
+                "reviews": [updated] if updated else [],
+                "restarts": restart_result,
+            }
+        except Exception as exc:
+            error_code = getattr(exc, "kind", None) or type(exc).__name__.lower()
+            failed = metrics.finish_review(
+                review_id,
+                status="failed",
+                error=str(error_code),
+                reviewer_agent=reviewer_agent,
+            )
+            self.log.warning("task review failed for %s/%s: %s", project_name, task_id, exc)
+            return {
+                "project": project_name,
+                "run": True,
+                "review": failed,
+                "reviews": [failed] if failed else [],
+                "error": str(exc),
+                "restarts": {
+                    "restarted": [],
+                    "accepted": [],
+                    "feedback": {},
+                    "rejected": [],
+                    "reopened": False,
+                    "review_id": review_id,
+                },
+            }
 
     async def rpc_project_task_restart(self, params: dict[str, Any], conn: Connection) -> dict[str, Any]:
         project_name = self._require_string(params, "project", "project name").strip()
@@ -2719,6 +3920,18 @@ class Service:
             if include_dependents and not restart_all
             else set(seeds)
         )
+        feedback_applied: list[str] = []
+        if "feedback" in params and params["feedback"] is not None:
+            raw_feedback = params["feedback"]
+            if not isinstance(raw_feedback, str) or not raw_feedback.strip():
+                raise RpcError("feedback must be non-empty text", EXIT_USAGE, "invalid_params")
+            feedback_applied = [tid for tid in seeds if tid in by_id]
+            review_restart.apply_review_feedback(
+                tasks,
+                {tid: [raw_feedback.strip()] for tid in feedback_applied},
+                source="manual",
+                count_restart=False,
+            )
         for task in tasks:
             if isinstance(task, dict) and str(task.get("id")) in targets:
                 self._reset_plan_task(task)
@@ -2751,6 +3964,7 @@ class Service:
         return {
             "project": self._project_view(self.db.get_project(project_name) or project),
             "restarted": [str(task.get("id")) for task in tasks if str(task.get("id")) in targets],
+            "feedback_applied": feedback_applied,
         }
 
     async def rpc_project_task_cancel(self, params: dict[str, Any], conn: Connection) -> dict[str, Any]:
@@ -3200,6 +4414,9 @@ class Service:
         attempts: list[dict[str, Any]] = []
         last_error: str | None = None
         reported: tuple[Any, Any, Any] | None = None
+        act_project = str(project.get("name") or "")
+        act_tid = str(task.get("id") or "")
+        act_key = f"task:{act_tid}" if act_tid else ""
 
         def failure_context() -> dict[str, Any]:
             return {
@@ -3224,6 +4441,16 @@ class Service:
                 "account": primary.get("account"),
             }
         )
+        if act_project and act_key:
+            self._activity_update(
+                act_project,
+                act_key,
+                input_text=task_prompt,
+                provider=primary["provider"],
+                model=primary["model"],
+                account=str(primary.get("account") or ""),
+                phase="working",
+            )
 
         async def consume() -> dict[str, Any] | None:
             nonlocal usage, last_error
@@ -3239,7 +4466,8 @@ class Service:
                     etype = str(ev.get("type") or "event")
                     data = ev.get("data") if isinstance(ev.get("data"), dict) else ev
                     if etype == "tool_call":
-                        for path in extract_changed_files(etype, ev):
+                        changed_now = extract_changed_files(etype, ev)
+                        for path in changed_now:
                             if path not in event_files:
                                 event_files.append(path)
                         tool_name = str(ev.get("toolName") or "tool")
@@ -3256,14 +4484,42 @@ class Service:
                         progress_lines.append(
                             f"tool_call: {tool_name}({preview(input_text, 240)})"
                         )
+                        if act_project and act_key:
+                            self._activity_event(
+                                act_project,
+                                act_key,
+                                "tool_call",
+                                f"tool_call: {tool_name}({preview(input_text, 240)})",
+                                name=tool_name,
+                                input=preview(input_text, 1200),
+                                files=changed_now,
+                            )
                     elif etype == "text":
                         text = ev.get("text")
                         if isinstance(text, str) and text.strip():
                             progress_lines.append("agent: " + preview(text.strip(), 600))
+                            if act_project and act_key:
+                                self._activity_event(
+                                    act_project,
+                                    act_key,
+                                    "text",
+                                    "agent: " + preview(text.strip(), 600),
+                                    output=text.strip()[:4000],
+                                )
                     elif etype == "error":
                         message = ev.get("message")
                         if isinstance(message, str) and message.strip():
                             progress_lines.append("error: " + preview(message.strip(), 400))
+                            if act_project and act_key:
+                                self._activity_update(
+                                    act_project, act_key, error=message.strip()[:1200]
+                                )
+                                self._activity_event(
+                                    act_project,
+                                    act_key,
+                                    "error",
+                                    "error: " + preview(message.strip(), 400),
+                                )
                     elif etype == "model_call":
                         if ev.get("scope") in (None, "main"):
                             report_target(
@@ -3275,6 +4531,30 @@ class Service:
                             )
                         if isinstance(data.get("usage"), dict) and data.get("usage"):
                             usage = data.get("usage")
+                        if act_project and act_key:
+                            act_now = self._activity_store(act_project).get(act_key) or {}
+                            self._activity_update(
+                                act_project,
+                                act_key,
+                                provider=str(data.get("provider") or primary["provider"]),
+                                model=str(data.get("model") or primary["model"]),
+                                account=str(data.get("account") or primary.get("account") or ""),
+                                usage=usage,
+                                model_calls=int(act_now.get("model_calls") or 0) + 1,
+                                phase="working",
+                            )
+                            elapsed_label = (
+                                f" {data.get('elapsed_ms')}ms"
+                                if data.get("elapsed_ms") is not None
+                                else ""
+                            )
+                            self._activity_event(
+                                act_project,
+                                act_key,
+                                "model_call",
+                                f"model_call {data.get('provider') or primary['provider']}/"
+                                f"{data.get('model') or primary['model']}{elapsed_label}",
+                            )
                         status_raw = data.get("status")
                         self._record_provider_limits(
                             str(data.get("provider") or "") or None,
@@ -3314,6 +4594,19 @@ class Service:
                                 "elapsed_ms": ev.get("elapsed_ms"),
                             }
                         )
+                        if act_project and act_key:
+                            self._activity_update(
+                                act_project,
+                                act_key,
+                                error=str(data.get("error") or last_error or "")[:1200],
+                                attempts=list(attempts),
+                            )
+                            self._activity_event(
+                                act_project,
+                                act_key,
+                                "provider_error",
+                                f"provider_error: {data.get('error') or ''}",
+                            )
                 elif mtype == "approval_request":
                     req_id = str(msg.get("id") or new_id("req"))
                     kind = str(msg.get("kind") or "permission")
@@ -3335,6 +4628,14 @@ class Service:
                         )
                         continue
                     pending_approvals.add(req_id)
+                    if act_project and act_key:
+                        self._activity_update(act_project, act_key, phase="waiting_approval")
+                        self._activity_event(
+                            act_project,
+                            act_key,
+                            "approval_request",
+                            f"Waiting for approval: {summary} ({kind})",
+                        )
                     future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
                     self.project_approvals[req_id] = future
                     self._add_notification(
@@ -3365,6 +4666,14 @@ class Service:
                         )
                         approved = False
                     pending_approvals.discard(req_id)
+                    if act_project and act_key:
+                        self._activity_update(act_project, act_key, phase="working")
+                        self._activity_event(
+                            act_project,
+                            act_key,
+                            "approval_resolved",
+                            f"Approval {'approved' if approved else 'denied'}: {summary}",
+                        )
                     bridge.send(
                         {
                             "type": "approval_response",
@@ -3375,6 +4684,14 @@ class Service:
                     await self._notify_state()
                 elif mtype == "result":
                     result = msg
+                    if act_project and act_key:
+                        self._activity_event(
+                            act_project,
+                            act_key,
+                            "worker_result",
+                            f"Worker finished with status {msg.get('status') or 'unknown'}.",
+                            output=str(msg.get("answer") or "") or None,
+                        )
                     break
             if result is None:
                 message = "FreeHive worker ended without a result"
@@ -3507,24 +4824,25 @@ class Service:
             PROJECT_TASK_SYSTEM_NOTE
             + f"\nProject: {project['name']}\nWorkspace directory: {project['directory']}"
         )
-        freebuff_worker = agent == "freebuff-tui" or (
-            agent == "freehive" and provider_hint in ("freebuff", "freebuff-tui")
-        )
+        effective_agent = provider_hint if provider_hint in NON_FREEHIVE_AGENTS else agent
+        freebuff_worker = effective_agent == "freebuff-tui" or (
+            agent == "freebuff-tui"
+        ) or (agent == "freehive" and provider_hint in ("freebuff", "freebuff-tui"))
         params: dict[str, Any] = {
             "prompt": task_prompt,
             "role": role,
             "system": system_note,
+            "cwd": project["directory"],
             "timeout": (
                 None if freebuff_worker else float(self.cfg["delegate_timeout"])
             ),
         }
         if agent == "freehive":
             params["provider"] = worker.get("provider") or "auto"
-            if worker.get("model"):
+            if agent_allows_model(effective_agent) and worker.get("model"):
                 params["model"] = worker["model"]
         else:
             params["agent"] = agent
-            params["cwd"] = project["directory"]
             if agent_allows_model(agent) and worker.get("model"):
                 params["model"] = worker["model"]
         return await self.rpc_delegate_run(
@@ -3547,6 +4865,24 @@ class Service:
         plan["hint"] = hint
         plan["finished_at"] = iso_time(time.time())
         plan["elapsed_ms"] = int(max(0.0, time.time() - started) * 1000)
+        orch_activity = (getattr(self, "agent_activity", None) or {}).get(project_name, {}).get("orchestrator")
+        if orch_activity and orch_activity.get("status") == "running":
+            self._activity_update(
+                project_name,
+                "orchestrator",
+                status="failed",
+                phase="failed",
+                error=error,
+                hint=hint or "",
+                current_activity="Orchestrator failed: " + error,
+                finished_at=iso_time(time.time()),
+            )
+            self._activity_event(
+                project_name,
+                "orchestrator",
+                "error",
+                "Orchestrator failed: " + error,
+            )
         with suppress(Exception):
             self.db.set_project_plan(project_name, plan, time.time())
         if fatal:
@@ -3565,6 +4901,358 @@ class Service:
         )
 
     async def _run_project_plan(
+        self,
+        project_name: str,
+        goal: str,
+        plan: dict[str, Any],
+        *,
+        prompt_goal: str | None = None,
+    ) -> None:
+        started = time.time()
+        self.plan_states[project_name] = plan
+        try:
+            project = self.db.get_project(project_name)
+            if project is None:
+                return
+            workers = self.db.list_project_agents(project_name)
+            worker_text = ", ".join(
+                f"{w['name']} ({w.get('agent') or 'freehive'}, {w.get('role') or DEFAULT_ROLE})"
+                for w in workers
+            )
+            min_agents, max_agents = self._swarm_range()
+            prompt_lines = [
+                f"Project: {project_name}",
+                f"Workspace directory: {project['directory']}",
+            ]
+            if project.get("description"):
+                prompt_lines.append(f"Project description: {project['description']}")
+            prompt_lines.append(
+                f"Swarm target: aim for between {min_agents} and {max_agents} worker agents "
+                "running in parallel. Worker agents are free, so split the work into many "
+                "independent tasks when the goal allows it."
+            )
+            prompt_lines.append(
+                f"Goal and instructions:\n{prompt_goal if prompt_goal is not None else goal}"
+            )
+            if worker_text:
+                prompt_lines.append(f"Available worker agents:\n{worker_text}")
+            else:
+                prompt_lines.append(
+                    "Worker agents: none yet; FreeHive adds one automatically for each task role as needed."
+                )
+            prompt = "\n\n".join(prompt_lines)
+            now_orch = time.time()
+            self._activity_update(
+                project_name,
+                "orchestrator",
+                kind="orchestrator",
+                title="Orchestrator",
+                status="running",
+                phase="planning",
+                agent="orchestrator",
+                agent_type=str(project.get("orchestrator") or PROJECT_ORCHESTRATOR_DEFAULT),
+                worker="orchestrator",
+                role="orchestrator",
+                provider=str(project.get("orchestrator") or PROJECT_ORCHESTRATOR_DEFAULT),
+                model=str(project.get("orchestrator_model") or ""),
+                attempt=0,
+                input_text=prompt,
+                output_parts=[],
+                output_text="",
+                answer="",
+                current_activity="Orchestrator is thinking…",
+                tool_calls=[],
+                changed_files=[],
+                error="",
+                hint="",
+                verification=None,
+                started_at=iso_time(now_orch),
+                finished_at=None,
+                model_calls=0,
+            )
+            self._activity_event(
+                project_name,
+                "orchestrator",
+                "started",
+                "Orchestrator is writing the plan document and task list…",
+            )
+            orch_result = await self._call_project_orchestrator(
+                project, project_plan_system_prompt(min_agents, max_agents), prompt
+            )
+            orch_info = dict(plan.get("orchestrator") or {})
+            orch_info.update(
+                {
+                    "provider": orch_result.get("provider"),
+                    "model": orch_result.get("model"),
+                }
+            )
+            if orch_result.get("account"):
+                orch_info["account"] = orch_result.get("account")
+            plan["orchestrator"] = orch_info
+            raw_answer = str(orch_result.get("answer") or "")
+            request_text = str(plan.get("request") or goal or "").strip()
+            summary, requirements, tests, tasks = self._extract_project_plan_full(
+                raw_answer, request=request_text
+            )
+            payload = self._project_plan_payload(raw_answer) or {"summary": summary}
+            document = plandoc.extract_document(
+                payload,
+                request=request_text,
+                summary=summary,
+                requirements=requirements,
+                tests=tests,
+                tasks=tasks,
+            )
+            if orchestrate.has_cycle(tasks):
+                raise RpcError("plan tasks have a dependency cycle", EXIT_ERROR, "invalid_plan")
+            plan["summary"] = summary
+            plan["document"] = document
+            plan["requirements"] = requirements
+            plan["tests"] = tests
+            plan["tasks"] = tasks
+            plan["max_parallel"] = None
+            plan["request"] = request_text
+            plan["goal"] = request_text
+            plan["test_failures"] = 0
+            plan["test_restarts"] = 0
+            plan["verification"] = None
+            plan["status"] = "awaiting_approval"
+            plan["error"] = None
+            plan["hint"] = None
+            plan["finished_at"] = None
+            plan["elapsed_ms"] = None
+            plan["updated_at"] = iso_time(time.time())
+            plan.pop("_cancel_reason", None)
+            self.db.set_project_plan(project_name, plan, time.time())
+            self._ensure_project_agents_for_tasks(project_name, tasks, workers)
+            self.db.set_project_plan(project_name, plan, time.time())
+            is_revision = int(plan.get("revisions") or 0) > 0
+            orch_provider = str(
+                orch_info.get("provider") or project.get("orchestrator") or PROJECT_ORCHESTRATOR_DEFAULT
+            )
+            orch_model = str(orch_info.get("model") or "")
+            self._activity_update(
+                project_name,
+                "orchestrator",
+                status="awaiting_approval",
+                phase="done",
+                agent_type=str(project.get("orchestrator") or PROJECT_ORCHESTRATOR_DEFAULT),
+                provider=orch_provider,
+                model=orch_model,
+                output_text=raw_answer,
+                answer=summary,
+                current_activity="Plan ready; waiting for approval.",
+                finished_at=iso_time(time.time()),
+                error="",
+            )
+            self._activity_event(
+                project_name,
+                "orchestrator",
+                "done",
+                ("Plan revision" if is_revision else "Plan")
+                + f" ready: {len(tasks)} task(s) waiting for approval.",
+                output=raw_answer,
+            )
+        except asyncio.CancelledError:
+            reason = str(plan.get("_cancel_reason") or "Plan was interrupted.")
+            self._fail_project_plan(project_name, plan, reason, started=started)
+            raise
+        except RpcError as exc:
+            hint = exc.data.get("hint") if isinstance(exc.data, dict) else None
+            self._fail_project_plan(
+                project_name,
+                plan,
+                exc.message,
+                hint=hint,
+                started=started,
+                fatal=exc.kind == "fatal_project_error",
+            )
+        except Exception as exc:  # defensive
+            self._fail_project_plan(project_name, plan, f"Plan failed: {exc}", started=started)
+        finally:
+            if self.plan_states.get(project_name) is plan:
+                self.plan_states.pop(project_name, None)
+
+    async def _run_project_plan_revision(
+        self,
+        project_name: str,
+        plan: dict[str, Any],
+        feedback: str,
+        started: float,
+    ) -> None:
+        self.plan_states[project_name] = plan
+        try:
+            project = self.db.get_project(project_name)
+            if project is None:
+                return
+            workers = self.db.list_project_agents(project_name)
+            min_agents, max_agents = self._swarm_range()
+            request_text = str(plan.get("request") or plan.get("goal") or "").strip()
+            current_tasks: list[dict[str, Any]] = []
+            for task in plan.get("tasks") or []:
+                if not isinstance(task, dict):
+                    continue
+                current_tasks.append(
+                    {
+                        "id": task.get("id"),
+                        "title": task.get("title"),
+                        "prompt": task.get("prompt"),
+                        "role": task.get("role"),
+                        "fileMode": task.get("file_mode") or task.get("fileMode"),
+                        "files": task.get("files") or [],
+                        "dependsOn": task.get("depends_on") or task.get("dependsOn") or [],
+                        "requirements": task.get("requirements") or [],
+                        "tests": task.get("tests") or [],
+                    }
+                )
+            prompt_lines = [
+                f"Project: {project_name}",
+                f"Workspace directory: {project['directory']}",
+            ]
+            if project.get("description"):
+                prompt_lines.append(f"Project description: {project['description']}")
+            prompt_lines.extend(
+                [
+                    "Original request:\n" + request_text,
+                    "Current plan document:\n" + str(plan.get("document") or ""),
+                    "Current tasks:\n" + json.dumps(current_tasks, ensure_ascii=False, indent=2),
+                    "User feedback for this revision:\n" + feedback,
+                    "Revise the plan to address the feedback. Keep the parts that still fit the "
+                    "request. Return the complete updated JSON plan with a detailed markdown plan "
+                    "document, plan requirements and tests, and the full task list with requirements "
+                    "and tests.",
+                ]
+            )
+            prompt = "\n\n".join(prompt_lines)
+            now_orch = time.time()
+            self._activity_update(
+                project_name,
+                "orchestrator",
+                kind="orchestrator",
+                title="Orchestrator",
+                status="running",
+                phase="planning",
+                agent="orchestrator",
+                agent_type=str(project.get("orchestrator") or PROJECT_ORCHESTRATOR_DEFAULT),
+                worker="orchestrator",
+                role="orchestrator",
+                provider=str(project.get("orchestrator") or PROJECT_ORCHESTRATOR_DEFAULT),
+                model=str(project.get("orchestrator_model") or ""),
+                attempt=0,
+                input_text=prompt,
+                output_parts=[],
+                output_text="",
+                answer="",
+                current_activity="Orchestrator is thinking…",
+                tool_calls=[],
+                changed_files=[],
+                error="",
+                hint="",
+                verification=None,
+                started_at=iso_time(now_orch),
+                finished_at=None,
+                model_calls=0,
+            )
+            self._activity_event(
+                project_name,
+                "orchestrator",
+                "started",
+                "Orchestrator is writing the plan document and task list…",
+            )
+            orch_result = await self._call_project_orchestrator(
+                project, project_plan_system_prompt(min_agents, max_agents), prompt
+            )
+            orch_info = dict(plan.get("orchestrator") or {})
+            orch_info.update(
+                {
+                    "provider": orch_result.get("provider"),
+                    "model": orch_result.get("model"),
+                }
+            )
+            if orch_result.get("account"):
+                orch_info["account"] = orch_result.get("account")
+            plan["orchestrator"] = orch_info
+            raw_answer = str(orch_result.get("answer") or "")
+            summary, requirements, tests, tasks = self._extract_project_plan_full(
+                raw_answer, request=request_text
+            )
+            payload = self._project_plan_payload(raw_answer) or {"summary": summary}
+            document = plandoc.extract_document(
+                payload,
+                request=request_text,
+                summary=summary,
+                requirements=requirements,
+                tests=tests,
+                tasks=tasks,
+            )
+            if orchestrate.has_cycle(tasks):
+                raise RpcError("plan tasks have a dependency cycle", EXIT_ERROR, "invalid_plan")
+            plan["summary"] = summary
+            plan["document"] = document
+            plan["requirements"] = requirements
+            plan["tests"] = tests
+            plan["tasks"] = tasks
+            plan["max_parallel"] = None
+            plan["request"] = request_text
+            plan["goal"] = request_text
+            plan["revisions"] = int(plan.get("revisions") or 0) + 1
+            plan["status"] = "awaiting_approval"
+            plan["error"] = None
+            plan["hint"] = None
+            plan["finished_at"] = None
+            plan["elapsed_ms"] = None
+            plan["updated_at"] = iso_time(time.time())
+            plan.pop("_cancel_reason", None)
+            self._ensure_project_agents_for_tasks(project_name, tasks, workers)
+            self.db.set_project_plan(project_name, plan, time.time())
+            orch_provider = str(
+                orch_info.get("provider") or project.get("orchestrator") or PROJECT_ORCHESTRATOR_DEFAULT
+            )
+            orch_model = str(orch_info.get("model") or "")
+            self._activity_update(
+                project_name,
+                "orchestrator",
+                status="awaiting_approval",
+                phase="done",
+                agent_type=str(project.get("orchestrator") or PROJECT_ORCHESTRATOR_DEFAULT),
+                provider=orch_provider,
+                model=orch_model,
+                output_text=raw_answer,
+                answer=summary,
+                current_activity="Plan revision ready; waiting for approval.",
+                finished_at=iso_time(time.time()),
+                error="",
+            )
+            self._activity_event(
+                project_name,
+                "orchestrator",
+                "done",
+                f"Plan revision ready: {len(tasks)} task(s) waiting for approval.",
+                output=raw_answer,
+            )
+        except asyncio.CancelledError:
+            reason = str(plan.get("_cancel_reason") or "Plan revision was interrupted.")
+            self._fail_project_plan(project_name, plan, reason, started=started)
+            raise
+        except RpcError as exc:
+            hint = exc.data.get("hint") if isinstance(exc.data, dict) else None
+            self._fail_project_plan(
+                project_name,
+                plan,
+                exc.message,
+                hint=hint,
+                started=started,
+                fatal=exc.kind == "fatal_project_error",
+            )
+        except Exception as exc:  # defensive
+            self._fail_project_plan(
+                project_name, plan, f"Plan revision failed: {exc}", started=started
+            )
+        finally:
+            if self.plan_states.get(project_name) is plan:
+                self.plan_states.pop(project_name, None)
+
+    async def _run_project_plan_legacy(
         self,
         project_name: str,
         goal: str,
@@ -3678,6 +5366,760 @@ class Service:
         project = self.db.get_project(project_name)
         if project is None:
             return
+        workspace = str(project.get("directory") or "")
+        tasks = plan.get("tasks") if isinstance(plan.get("tasks"), list) else []
+        workers = list(workers) if workers is not None else self.db.list_project_agents(project_name)
+        workers = self._ensure_project_agents_for_tasks(project_name, tasks, workers)
+        by_id = {
+            str(task["id"]): task
+            for task in tasks
+            if isinstance(task, dict) and task.get("id") is not None
+        }
+        index_by_id = {str(task["id"]): index for index, task in enumerate(tasks)}
+        plan_reqs = verify.normalize_requirements(plan.get("requirements"))
+        if not plan_reqs:
+            plan_reqs = [verify.fallback_requirement(goal or plan.get("goal") or project_name)]
+        plan["requirements"] = plan_reqs
+        plan_tests = verify.normalize_tests(plan.get("tests"), plan_reqs)
+        if not plan_tests:
+            plan_tests = verify.fallback_plan_tests(plan_reqs)
+        plan["tests"] = plan_tests
+        plan["test_failures"] = int(plan.get("test_failures") or 0)
+        plan["test_restarts"] = int(plan.get("test_restarts") or 0)
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            task_reqs = verify.normalize_requirements(task.get("requirements"))
+            if not task_reqs:
+                task_reqs = [verify.fallback_requirement(str(task.get("title") or "task"))]
+            task["requirements"] = task_reqs
+            task_tests = verify.normalize_tests(task.get("tests"), task_reqs)
+            if not task_tests:
+                task_tests = verify.fallback_task_tests(task_reqs)
+            task["tests"] = task_tests
+            task["test_failures"] = int(task.get("test_failures") or 0)
+            task["test_restarts"] = int(task.get("test_restarts") or 0)
+        active: dict[str, asyncio.Task[None]] = {}
+        wake = asyncio.Event()
+        fatal: dict[str, Any] = {}
+        self.plan_active[project_name] = active
+        self.plan_wakeups[project_name] = wake
+
+        async def run_task(task: dict[str, Any]) -> None:
+            task_started = time.time()
+            tid = str(task["id"])
+            index = index_by_id[tid]
+            role = str(task.get("role") or DEFAULT_ROLE)
+            worker = self._pick_project_worker(workers, role, index)
+            candidates = self._project_task_provider_candidates(project, worker, role)
+            attempt_plan = candidates[: self._provider_attempt_limit()]
+            original_prompt = str(task.get("prompt") or "")
+            continuation_raw = task.get("continuation")
+            prior: dict[str, Any] | None = (
+                dict(continuation_raw) if isinstance(continuation_raw, dict) else None
+            )
+            any_adapter = any(
+                self._project_worker_route(item)[0] == "adapter"
+                for item in attempt_plan
+            )
+            context_path: Path | None = None
+            if any_adapter:
+                existing_state = prior.get("state_file") if prior is not None else None
+                if isinstance(existing_state, str) and existing_state:
+                    context_path = Path(existing_state)
+                else:
+                    context_path = states_dir() / f"project-task-{new_id('ctx')}.json"
+                    if prior is not None:
+                        prior["state_file"] = str(context_path)
+            attempt = int(task.get("attempt") or 0)
+            task["status"] = "running"
+            task["retries"] = 0
+            task.pop("fatal", None)
+            task["started_at"] = iso_time(task_started)
+            task["phase"] = "working"
+
+            def current() -> bool:
+                return int(task.get("attempt") or 0) == attempt and task.get("status") == "running"
+
+            def report_target(target: dict[str, Any]) -> None:
+                if not current():
+                    return
+                if target.get("provider"):
+                    task["provider"] = target.get("provider")
+                if target.get("model"):
+                    task["model"] = target.get("model")
+                if target.get("account"):
+                    task["account"] = target.get("account")
+                else:
+                    task.pop("account", None)
+                self._activity_update(
+                    project_name,
+                    f"task:{tid}",
+                    provider=task.get("provider") or "",
+                    model=task.get("model") or "",
+                    account=task.get("account") or "",
+                )
+                self.db.set_project_plan(project_name, plan, time.time())
+
+            def reset_attempt_fields() -> None:
+                for key in (
+                    "answer",
+                    "error",
+                    "hint",
+                    "changed_files",
+                    "attempts",
+                    "finished_at",
+                    "elapsed_ms",
+                    "account",
+                ):
+                    task.pop(key, None)
+
+            def apply_attempt_worker(attempt_worker: dict[str, Any]) -> tuple[str, str, str]:
+                kind, agent_type, provider_key = self._project_worker_route(attempt_worker)
+                task["agent"] = attempt_worker.get("name")
+                task["agent_type"] = agent_type
+                task["worker"] = agent_type + (
+                    f"/{attempt_worker.get('provider')}" if attempt_worker.get("provider") else ""
+                )
+                if agent_type == "freehive":
+                    task["provider"] = attempt_worker.get("provider") or "auto"
+                    task["model"] = attempt_worker.get("model")
+                else:
+                    task["provider"] = agent_type
+                    task["model"] = (
+                        attempt_worker.get("model")
+                        if agent_allows_model(agent_type) and attempt_worker.get("model")
+                        else agent_type
+                    )
+                return kind, agent_type, provider_key
+
+            def base_prompt() -> str:
+                task_reqs = verify.normalize_requirements(task.get("requirements")) or [
+                    verify.fallback_requirement(str(task.get("title") or tid))
+                ]
+                task_tests = verify.normalize_tests(task.get("tests"), task_reqs) or verify.fallback_task_tests(task_reqs)
+                text = verify.task_prompt(original_prompt, task_reqs, task_tests)
+                if plan_reqs and plan_reqs != task_reqs:
+                    text += "\n\nProject plan requirements (all must be met):\n" + "\n".join(
+                        f"{i}. {req}" for i, req in enumerate(plan_reqs, start=1)
+                    )
+                feedback = review_restart.feedback_for_prompt(task, plan_reqs)
+                if feedback:
+                    text += "\n\n" + feedback
+                return text
+
+            def attempt_prompt(is_adapter: bool) -> str:
+                base = base_prompt()
+                if prior is None:
+                    return base
+                history_attached = False
+                if is_adapter and context_path is not None and context_path.is_file():
+                    with suppress(OSError):
+                        history_attached = context_path.stat().st_size > 0
+                return project_task_continuation_prompt(
+                    base,
+                    error=str(prior.get("error") or ""),
+                    changed_files=[
+                        str(item)
+                        for item in (prior.get("changed_files") or [])
+                        if isinstance(item, str) and item
+                    ],
+                    progress="" if history_attached else str(prior.get("progress") or ""),
+                )
+
+            reset_attempt_fields()
+            apply_attempt_worker(attempt_plan[0])
+            self._activity_start_task(
+                project_name,
+                task,
+                input_text=original_prompt,
+                role=role,
+                worker=attempt_plan[0],
+            )
+            self.db.set_project_plan(project_name, plan, time.time())
+
+            try:
+                tried_providers: list[str] = []
+                for attempt_index, attempt_worker in enumerate(attempt_plan):
+                    if not current():
+                        return
+                    if attempt_index > 0:
+                        task["retries"] = attempt_index
+                        reset_attempt_fields()
+                        self.log.warning(
+                            "project %s task %s retry %d with provider %s (tried %d/%d providers, continuing prior context)",
+                            project_name,
+                            tid,
+                            attempt_index,
+                            self._project_worker_route(attempt_worker)[2],
+                            attempt_index + 1,
+                            self._provider_attempt_limit(),
+                        )
+                    kind, agent_type, provider_key = apply_attempt_worker(attempt_worker)
+                    delegate_prompt = attempt_prompt(kind == "adapter")
+                    self._activity_update(
+                        project_name,
+                        f"task:{tid}",
+                        status="running",
+                        phase="working",
+                        agent=attempt_worker.get("name") or agent_type,
+                        agent_type=agent_type,
+                        worker=task.get("worker") or attempt_worker.get("name") or "",
+                        role=role,
+                        provider=task.get("provider") or "",
+                        model=task.get("model") or "",
+                        input_text=delegate_prompt,
+                        attempt=int(task.get("attempt") or 0),
+                        provider_attempt=attempt_index + 1,
+                    )
+                    if attempt_index > 0:
+                        self._activity_event(
+                            project_name,
+                            f"task:{tid}",
+                            "provider_retry",
+                            f"Trying provider {task.get('provider') or provider_key} "
+                            f"(attempt {attempt_index + 1})",
+                        )
+                    self.db.set_project_plan(project_name, plan, time.time())
+                    try:
+                        res = await self._delegate_project_task(
+                            project,
+                            attempt_worker,
+                            task,
+                            on_target=report_target,
+                            prompt=delegate_prompt,
+                            context_path=context_path if kind == "adapter" else None,
+                        )
+                        if not current():
+                            return
+                        task["answer"] = res.get("answer") or ""
+                        if res.get("provider"):
+                            task["provider"] = res.get("provider")
+                        if res.get("model"):
+                            task["model"] = res.get("model")
+                        if res.get("account"):
+                            task["account"] = res.get("account")
+                        merged_changed = dedupe(
+                            [
+                                str(item)
+                                for item in ((prior or {}).get("changed_files") or [])
+                                if isinstance(item, str) and item
+                            ]
+                            + [
+                                str(item)
+                                for item in (res.get("changed_files") or [])
+                                if isinstance(item, str) and item
+                            ]
+                        )
+                        if merged_changed:
+                            task["changed_files"] = merged_changed
+                        task["phase"] = "verifying"
+                        self._activity_update(
+                            project_name,
+                            f"task:{tid}",
+                            status="running",
+                            phase="verifying",
+                            provider=task.get("provider") or "",
+                            model=task.get("model") or "",
+                            answer=task.get("answer") or "",
+                            changed_files=list(task.get("changed_files") or []),
+                        )
+                        self._activity_event(
+                            project_name,
+                            f"task:{tid}",
+                            "result",
+                            f"Worker finished; running {len(task.get('tests') or [])} task test(s).",
+                            output=task.get("answer") or None,
+                        )
+                        self.db.set_project_plan(project_name, plan, time.time())
+                        verification = await verify.run_tests(
+                            workspace,
+                            task.get("tests") or [],
+                            requirements=task.get("requirements") or [],
+                            answer=task.get("answer") or "",
+                        )
+                        if not current():
+                            return
+                        task["verification"] = verification
+                        if verification.get("passed"):
+                            task["status"] = "succeeded"
+                            task["test_failures"] = 0
+                            task["phase"] = "done"
+                            task.pop("continuation", None)
+                            task.pop("review_feedback", None)
+                            if context_path is not None:
+                                with suppress(OSError):
+                                    context_path.unlink()
+                            self._activity_update(
+                                project_name,
+                                f"task:{tid}",
+                                status="succeeded",
+                                phase="done",
+                                verification=verification,
+                                finished_at=iso_time(time.time()),
+                            )
+                            self._activity_event(
+                                project_name,
+                                f"task:{tid}",
+                                "done",
+                                f"Task tests passed ({verification.get('total') or 0} test(s)).",
+                            )
+                            return
+                        previous_failures = int(task.get("test_failures") or 0) + 1
+                        task["test_failures"] = previous_failures
+                        task["test_restarts"] = int(task.get("test_restarts") or 0) + 1
+                        task["error"] = "Task tests failed: " + str(
+                            verification.get("error") or "one or more tests failed"
+                        )
+                        task["hint"] = None
+                        self._activity_update(
+                            project_name,
+                            f"task:{tid}",
+                            status="restarting",
+                            phase="tests_failed",
+                            verification=verification,
+                            error=task["error"],
+                            test_failures=previous_failures,
+                            test_restarts=int(task.get("test_restarts") or 0),
+                        )
+                        self._activity_event(
+                            project_name,
+                            f"task:{tid}",
+                            "tests_failed",
+                            str(task["error"])[:1200],
+                        )
+                        self.log.warning(
+                            "project %s task %s tests failed (%d/%d): %s; restarting task from scratch",
+                            project_name,
+                            tid,
+                            previous_failures,
+                            self._task_test_failure_limit(),
+                            preview(str(verification.get("error") or "tests failed"), 200),
+                        )
+                        if context_path is not None:
+                            with suppress(OSError):
+                                context_path.unlink()
+                        task.pop("continuation", None)
+                        prior = None
+                        restart_deps: list[str] = []
+                        if previous_failures >= self._task_test_failure_limit():
+                            restart_deps = [
+                                dep_id
+                                for dep_id in task.get("depends_on") or []
+                                if dep_id in by_id
+                            ]
+                            for dep_id in restart_deps:
+                                dep = by_id[dep_id]
+                                if dep.get("status") == "succeeded":
+                                    self.log.warning(
+                                        "project %s task %s failed tests %d times in a row; restarting dependency %s from scratch",
+                                        project_name,
+                                        tid,
+                                        previous_failures,
+                                        dep_id,
+                                    )
+                                    self._remove_plan_context_files({"tasks": [dep]})
+                                    self._reset_plan_task(
+                                        dep, complete=True, fresh_counters=True
+                                    )
+                                    dep.pop("review_feedback", None)
+                            self.log.warning(
+                                "project %s task %s reached %d consecutive test failures; restarting task and %d dependency task(s) from scratch",
+                                project_name,
+                                tid,
+                                previous_failures,
+                                len(restart_deps),
+                            )
+                        self._remove_plan_context_files({"tasks": [task]})
+                        self._reset_plan_task(task, complete=True)
+                        if restart_deps:
+                            task["restarted_dependencies"] = restart_deps
+                        self.db.set_project_plan(project_name, plan, time.time())
+                        wake.set()
+                        return
+                    except RpcError as exc:
+                        if not current():
+                            return
+                        error_message = exc.message
+                        hint = (
+                            exc.data.get("hint")
+                            if isinstance(exc.data, dict) and exc.data.get("hint")
+                            else None
+                        )
+                        attempts = (
+                            exc.data.get("attempts")
+                            if isinstance(exc.data, dict)
+                            and isinstance(exc.data.get("attempts"), list)
+                            else None
+                        )
+                        context = (
+                            exc.data.get("context")
+                            if isinstance(exc.data, dict)
+                            and isinstance(exc.data.get("context"), dict)
+                            else {}
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # defensive
+                        if not current():
+                            return
+                        error_message = str(exc)
+                        hint = None
+                        attempts = None
+                        context = {}
+
+                    progress_lines: list[str] = []
+                    if prior is not None and isinstance(prior.get("progress"), str):
+                        if prior["progress"].strip():
+                            progress_lines.append(prior["progress"].strip())
+                    attempt_progress = context.get("progress")
+                    if isinstance(attempt_progress, str) and attempt_progress.strip():
+                        progress_lines.append(attempt_progress.strip())
+                    elif isinstance(attempt_progress, list):
+                        progress_lines.extend(
+                            str(item) for item in attempt_progress if isinstance(item, str)
+                        )
+                    prior_files = [
+                        str(item)
+                        for item in ((prior or {}).get("changed_files") or [])
+                        if isinstance(item, str) and item
+                    ]
+                    attempt_files = context.get("changed_files")
+                    if isinstance(attempt_files, list):
+                        prior_files.extend(
+                            str(item)
+                            for item in attempt_files
+                            if isinstance(item, str) and item
+                        )
+                    updated_prior: dict[str, Any] = {
+                        "error": error_message,
+                        "changed_files": dedupe(prior_files),
+                        "progress": join_progress(progress_lines),
+                    }
+                    if context_path is not None:
+                        updated_prior["state_file"] = str(context_path)
+                    prior = updated_prior
+                    task["continuation"] = prior
+                    if provider_key not in tried_providers:
+                        tried_providers.append(provider_key)
+                    if attempt_index + 1 < len(attempt_plan):
+                        self._activity_update(
+                            project_name,
+                            f"task:{tid}",
+                            status="running",
+                            phase="retrying_provider",
+                            error=error_message,
+                            hint=hint or "",
+                            attempts=list(task.get("attempts") or []),
+                        )
+                        self._activity_event(
+                            project_name,
+                            f"task:{tid}",
+                            "provider_failed",
+                            f"Provider {provider_key} failed: {error_message}",
+                        )
+                        self.log.warning(
+                            "project %s task %s provider %s failed (%d/%d providers tried): %s",
+                            project_name,
+                            tid,
+                            provider_key,
+                            len(tried_providers),
+                            self._provider_attempt_limit(),
+                            preview(error_message, 200),
+                        )
+                        continue
+                    task["status"] = "failed"
+                    task["error"] = error_message
+                    if hint:
+                        task["hint"] = hint
+                    if attempts is not None:
+                        task["attempts"] = attempts
+                    task["fatal"] = True
+                    fatal.update(
+                        {
+                            "task_id": tid,
+                            "title": str(task.get("title") or tid),
+                            "error": error_message,
+                            "providers": list(tried_providers),
+                            "retries": int(task.get("retries") or 0),
+                        }
+                    )
+                    self.log.error(
+                        "fatal project error: %s task %s failed after trying %d provider(s) (%s): %s",
+                        project_name,
+                        tid,
+                        len(tried_providers),
+                        ", ".join(tried_providers),
+                        preview(error_message, 300),
+                    )
+                    self._activity_update(
+                        project_name,
+                        f"task:{tid}",
+                        status="failed",
+                        phase="failed",
+                        error=error_message,
+                        hint=hint or "",
+                        attempts=list(task.get("attempts") or []),
+                        finished_at=iso_time(time.time()),
+                        provider=task.get("provider") or "",
+                        model=task.get("model") or "",
+                    )
+                    self._activity_event(
+                        project_name,
+                        f"task:{tid}",
+                        "error",
+                        "Task failed: " + error_message,
+                    )
+                    self.db.set_project_plan(project_name, plan, time.time())
+                    return
+            finally:
+                if int(task.get("attempt") or 0) == attempt:
+                    task["elapsed_ms"] = int(max(0.0, time.time() - task_started) * 1000)
+                    if task.get("status") in ("succeeded", "failed"):
+                        task["finished_at"] = iso_time(time.time())
+                    self.db.set_project_plan(project_name, plan, time.time())
+
+        all_succeeded = False
+        try:
+            while True:
+                while True:
+                    wake.clear()
+                    changed = True
+                    while changed:
+                        changed = False
+                        for task in tasks:
+                            if task.get("status") != "pending":
+                                continue
+                            deps = [
+                                by_id[dep_id]
+                                for dep_id in task.get("depends_on") or []
+                                if dep_id in by_id
+                            ]
+                            failed_dep = next(
+                                (
+                                    dep
+                                    for dep in deps
+                                    if dep.get("status") in ("failed", "cancelled", "skipped")
+                                ),
+                                None,
+                            )
+                            if failed_dep is not None:
+                                task["status"] = "skipped"
+                                task["error"] = (
+                                    "dependency failed: "
+                                    + str(failed_dep.get("title") or failed_dep.get("id"))
+                                )
+                                changed = True
+                                self.db.set_project_plan(project_name, plan, time.time())
+                    for task in tasks:
+                        tid = str(task["id"])
+                        if task.get("status") != "pending" or tid in active:
+                            continue
+                        deps = [
+                            by_id[dep_id]
+                            for dep_id in task.get("depends_on") or []
+                            if dep_id in by_id
+                        ]
+                        if not all(dep.get("status") == "succeeded" for dep in deps):
+                            continue
+                        if any(orchestrate.tasks_overlap(task, by_id[aid]) for aid in active):
+                            continue
+                        active[tid] = asyncio.create_task(run_task(task))
+                    if not active:
+                        pending_left = [t for t in tasks if t.get("status") == "pending"]
+                        if pending_left:
+                            for task in pending_left:
+                                task["status"] = "failed"
+                                task["error"] = "dependency cycle or blocked dependency"
+                            self.db.set_project_plan(project_name, plan, time.time())
+                        break
+                    wake_wait = asyncio.create_task(wake.wait())
+                    try:
+                        done, _ = await asyncio.wait(
+                            set(active.values()) | {wake_wait},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not wake_wait.done():
+                            wake_wait.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await wake_wait
+                    for tid, atask in list(active.items()):
+                        if atask in done:
+                            try:
+                                await atask
+                            except asyncio.CancelledError:
+                                current_task = asyncio.current_task()
+                                if current_task is not None and getattr(current_task, "cancelling", lambda: 0)():
+                                    raise
+                            except Exception:
+                                pass
+                            active.pop(tid, None)
+                    if fatal:
+                        break
+                if fatal:
+                    break
+                all_succeeded = bool(tasks) and all(
+                    task.get("status") == "succeeded" for task in tasks
+                )
+                if not all_succeeded:
+                    break
+                verification = await verify.run_tests(
+                    workspace,
+                    plan.get("tests") or [],
+                    requirements=plan.get("requirements") or [],
+                    tasks_ok=True,
+                    answer="",
+                )
+                plan["verification"] = verification
+                if verification.get("passed"):
+                    plan["test_failures"] = 0
+                    self.db.set_project_plan(project_name, plan, time.time())
+                    break
+                plan["test_failures"] = int(plan.get("test_failures") or 0) + 1
+                plan["test_restarts"] = int(plan.get("test_restarts") or 0) + 1
+                plan["error"] = "Plan tests failed: " + str(
+                    verification.get("error") or "one or more plan tests failed"
+                )
+                self.log.warning(
+                    "project %s plan tests failed (%s); restarting all %d task(s) from scratch (plan test restart %d)",
+                    project_name,
+                    preview(str(verification.get("error") or "tests failed"), 200),
+                    len(tasks),
+                    plan["test_restarts"],
+                )
+                for task in tasks:
+                    self._remove_plan_context_files({"tasks": [task]})
+                    self._reset_plan_task(task, complete=True, fresh_counters=True)
+                    task.pop("review_feedback", None)
+                self.db.set_project_plan(project_name, plan, time.time())
+                all_succeeded = False
+                continue
+            if fatal:
+                now = time.time()
+                fatal_tid = str(fatal.get("task_id") or "")
+                fatal_title = str(fatal.get("title") or fatal_tid)
+                fatal_error = str(fatal.get("error") or "unknown error")
+                fatal_providers = [
+                    str(item)
+                    for item in (fatal.get("providers") or [])
+                    if isinstance(item, str) and item
+                ]
+                if len(fatal_providers) >= self._provider_attempt_limit():
+                    provider_note = f"failed after {len(fatal_providers)} different providers failed"
+                elif fatal_providers:
+                    provider_note = (
+                        f"failed after all {len(fatal_providers)} available provider(s) failed "
+                        f"(fewer than {self._provider_attempt_limit()} were available)"
+                    )
+                else:
+                    provider_note = "failed after all available providers failed"
+                reason = (
+                    f"Fatal project error: task {fatal_tid} ({fatal_title}) "
+                    f"{provider_note}: {fatal_error}"
+                )
+                for tid, atask in list(active.items()):
+                    other = by_id.get(tid)
+                    if other is not None and other.get("status") == "running":
+                        other["status"] = "failed"
+                        other["error"] = (
+                            "Stopped after fatal project error in task " + fatal_tid
+                        )
+                        other["finished_at"] = iso_time(now)
+                    if not atask.done():
+                        atask.cancel()
+                if active:
+                    await asyncio.gather(*active.values(), return_exceptions=True)
+                active.clear()
+                for task in tasks:
+                    if str(task.get("id")) == fatal_tid:
+                        continue
+                    if task.get("status") == "pending":
+                        task["status"] = "skipped"
+                        task["error"] = (
+                            "fatal project error: task " + fatal_tid + " failed"
+                        )
+                        task["finished_at"] = iso_time(now)
+                self.db.set_project_plan(project_name, plan, now)
+                raise RpcError(
+                    reason,
+                    EXIT_RUN_FAILED,
+                    "fatal_project_error",
+                    {
+                        "task": fatal_tid,
+                        "retries": int(fatal.get("retries") or 0),
+                        "providers": fatal_providers,
+                    },
+                )
+        except asyncio.CancelledError:
+            reason = str(plan.get("_cancel_reason") or "Plan was interrupted.")
+            for atask in list(active.values()):
+                if not atask.done():
+                    atask.cancel()
+            if active:
+                await asyncio.gather(*active.values(), return_exceptions=True)
+            for task in tasks:
+                if task.get("status") == "running":
+                    task["status"] = "failed"
+                    task["error"] = reason
+                elif task.get("status") == "pending":
+                    task["status"] = "skipped"
+                    task["error"] = reason
+            with suppress(Exception):
+                self.db.set_project_plan(project_name, plan, time.time())
+            raise
+        finally:
+            if self.plan_active.get(project_name) is active:
+                self.plan_active.pop(project_name, None)
+            if self.plan_wakeups.get(project_name) is wake:
+                self.plan_wakeups.pop(project_name, None)
+        plan["status"] = "succeeded" if all_succeeded else "failed"
+        if all_succeeded:
+            plan["error"] = None
+            plan["hint"] = None
+        else:
+            failed_tasks = [
+                task for task in tasks if task.get("status") != "succeeded"
+            ]
+            plan["error"] = plan.get("error") or (
+                f"{len(failed_tasks)} task(s) did not succeed"
+            )
+        plan["finished_at"] = iso_time(time.time())
+        plan["elapsed_ms"] = int(max(0.0, time.time() - started) * 1000)
+        self.db.set_project_plan(project_name, plan, time.time())
+        with suppress(Exception):
+            failed_tasks = sum(1 for task in tasks if task.get("status") != "succeeded")
+            if plan["status"] == "succeeded":
+                self._add_notification(
+                    "project_plan_finished",
+                    f"Plan finished: {project_name}",
+                    f"{len(tasks)} task(s) succeeded in {max(0, int(time.time() - started))}s.",
+                    level="success",
+                    route="projects",
+                    ref=project_name,
+                )
+            else:
+                self._add_notification(
+                    "project_plan_failed",
+                    f"Plan did not finish: {project_name}",
+                    f"{failed_tasks} task(s) did not succeed: {plan.get('error') or ''}",
+                    level="error",
+                    route="projects",
+                    ref=project_name,
+                )
+
+    async def _run_plan_tasks_legacy(
+        self,
+        project_name: str,
+        plan: dict[str, Any],
+        goal: str,
+        started: float,
+        *,
+        workers: list[dict[str, Any]] | None = None,
+    ) -> None:
+        project = self.db.get_project(project_name)
+        if project is None:
+            return
         tasks = plan.get("tasks") if isinstance(plan.get("tasks"), list) else []
         workers = list(workers) if workers is not None else self.db.list_project_agents(project_name)
         workers = self._ensure_project_agents_for_tasks(project_name, tasks, workers)
@@ -3700,7 +6142,7 @@ class Service:
             role = str(task.get("role") or DEFAULT_ROLE)
             worker = self._pick_project_worker(workers, role, index)
             candidates = self._project_task_provider_candidates(project, worker, role)
-            attempt_plan = candidates[:PROJECT_TASK_MIN_PROVIDERS]
+            attempt_plan = candidates[: self._provider_attempt_limit()]
             original_prompt = str(task.get("prompt") or "")
             continuation_raw = task.get("continuation")
             prior: dict[str, Any] | None = (
@@ -3739,6 +6181,13 @@ class Service:
                     task["account"] = target.get("account")
                 else:
                     task.pop("account", None)
+                self._activity_update(
+                    project_name,
+                    f"task:{tid}",
+                    provider=task.get("provider") or "",
+                    model=task.get("model") or "",
+                    account=task.get("account") or "",
+                )
                 self.db.set_project_plan(project_name, plan, time.time())
 
             def reset_attempt_fields() -> None:
@@ -3793,6 +6242,13 @@ class Service:
 
             reset_attempt_fields()
             apply_attempt_worker(attempt_plan[0])
+            self._activity_start_task(
+                project_name,
+                task,
+                input_text=original_prompt,
+                role=role,
+                worker=attempt_plan[0],
+            )
             self.db.set_project_plan(project_name, plan, time.time())
 
             try:
@@ -3810,9 +6266,33 @@ class Service:
                             attempt_index,
                             self._project_worker_route(attempt_worker)[2],
                             attempt_index + 1,
-                            PROJECT_TASK_MIN_PROVIDERS,
+                            self._provider_attempt_limit(),
                         )
                     kind, agent_type, provider_key = apply_attempt_worker(attempt_worker)
+                    delegate_prompt = attempt_prompt(kind == "adapter")
+                    self._activity_update(
+                        project_name,
+                        f"task:{tid}",
+                        status="running",
+                        phase="working",
+                        agent=attempt_worker.get("name") or agent_type,
+                        agent_type=agent_type,
+                        worker=task.get("worker") or attempt_worker.get("name") or "",
+                        role=role,
+                        provider=task.get("provider") or "",
+                        model=task.get("model") or "",
+                        input_text=delegate_prompt,
+                        attempt=int(task.get("attempt") or 0),
+                        provider_attempt=attempt_index + 1,
+                    )
+                    if attempt_index > 0:
+                        self._activity_event(
+                            project_name,
+                            f"task:{tid}",
+                            "provider_retry",
+                            f"Trying provider {task.get('provider') or provider_key} "
+                            f"(attempt {attempt_index + 1})",
+                        )
                     self.db.set_project_plan(project_name, plan, time.time())
                     try:
                         res = await self._delegate_project_task(
@@ -3820,7 +6300,7 @@ class Service:
                             attempt_worker,
                             task,
                             on_target=report_target,
-                            prompt=attempt_prompt(kind == "adapter"),
+                            prompt=delegate_prompt,
                             context_path=context_path if kind == "adapter" else None,
                         )
                         if not current():
@@ -3918,13 +6398,28 @@ class Service:
                     if provider_key not in tried_providers:
                         tried_providers.append(provider_key)
                     if attempt_index + 1 < len(attempt_plan):
+                        self._activity_update(
+                            project_name,
+                            f"task:{tid}",
+                            status="running",
+                            phase="retrying_provider",
+                            error=error_message,
+                            hint=hint or "",
+                            attempts=list(task.get("attempts") or []),
+                        )
+                        self._activity_event(
+                            project_name,
+                            f"task:{tid}",
+                            "provider_failed",
+                            f"Provider {provider_key} failed: {error_message}",
+                        )
                         self.log.warning(
                             "project %s task %s provider %s failed (%d/%d providers tried): %s",
                             project_name,
                             tid,
                             provider_key,
                             len(tried_providers),
-                            PROJECT_TASK_MIN_PROVIDERS,
+                            self._provider_attempt_limit(),
                             preview(error_message, 200),
                         )
                         continue
@@ -3951,6 +6446,24 @@ class Service:
                         len(tried_providers),
                         ", ".join(tried_providers),
                         preview(error_message, 300),
+                    )
+                    self._activity_update(
+                        project_name,
+                        f"task:{tid}",
+                        status="failed",
+                        phase="failed",
+                        error=error_message,
+                        hint=hint or "",
+                        attempts=list(task.get("attempts") or []),
+                        finished_at=iso_time(time.time()),
+                        provider=task.get("provider") or "",
+                        model=task.get("model") or "",
+                    )
+                    self._activity_event(
+                        project_name,
+                        f"task:{tid}",
+                        "error",
+                        "Task failed: " + error_message,
                     )
                     self.db.set_project_plan(project_name, plan, time.time())
                     return
@@ -4048,12 +6561,12 @@ class Service:
                     for item in (fatal.get("providers") or [])
                     if isinstance(item, str) and item
                 ]
-                if len(fatal_providers) >= PROJECT_TASK_MIN_PROVIDERS:
+                if len(fatal_providers) >= self._provider_attempt_limit():
                     provider_note = f"failed after {len(fatal_providers)} different providers failed"
                 elif fatal_providers:
                     provider_note = (
                         f"failed after all {len(fatal_providers)} available provider(s) failed "
-                        f"(fewer than {PROJECT_TASK_MIN_PROVIDERS} were available)"
+                        f"(fewer than {self._provider_attempt_limit()} were available)"
                     )
                 else:
                     provider_note = "failed after all available providers failed"
@@ -4902,6 +7415,7 @@ class Service:
                     total_timeout=total_timeout,
                     cwd=cwd_param,
                     limit_concurrency=limit_concurrency,
+                    extra_system=extra_system,
                 )
             if on_target is not None:
                 on_target({"provider": agent, "model": model_override or agent})
@@ -4913,6 +7427,7 @@ class Service:
                 cwd=cwd_param,
                 model=model_override,
                 limit_concurrency=limit_concurrency,
+                extra_system=extra_system,
             )
         targets = await self._resolve_route(provider_override, model_override, role=role_name)
         system_prompt = SUBAGENT_ROLES[role_name]["prompt"]
@@ -5080,6 +7595,16 @@ class Service:
                 message += f" Last error: {last_error}"
             raise RpcError(message, EXIT_RUN_FAILED, "delegate_failed", data)
 
+    @staticmethod
+    def _external_role_prompt(role_name: str) -> str:
+        """Role prompt for coding agents that can edit files in their workspace."""
+        prompt = SUBAGENT_ROLES[role_name]["prompt"]
+        return prompt.replace(
+            "You cannot edit the caller's files directly.",
+            "You have file tools for the workspace folder. Edit the files in the workspace "
+            "directly when the task asks for changes.",
+        )
+
     async def _tui_delegate(
         self,
         prompt: str,
@@ -5088,6 +7613,7 @@ class Service:
         total_timeout: float | None,
         cwd: str | None = None,
         limit_concurrency: bool = True,
+        extra_system: str | None = None,
     ) -> dict[str, Any]:
         """Run one prompt through the Freebuff TUI as a one-shot subagent."""
         temp_dir: str | None = None
@@ -5105,8 +7631,12 @@ class Service:
             temp_dir = tempfile.mkdtemp(prefix="del-", dir=str(root))
             work_dir = temp_dir
         stats = self.delegate_stats
-        role_prompt = SUBAGENT_ROLES[role_name]["prompt"]
-        composed = f"[Act as a {role_name} subagent. {role_prompt}]\n\n{prompt}"
+        role_prompt = self._external_role_prompt(role_name)
+        prompt_parts = [f"[Act as a {role_name} subagent. {role_prompt}]"]
+        if isinstance(extra_system, str) and extra_system.strip():
+            prompt_parts.append(extra_system.strip())
+        prompt_parts.append(prompt)
+        composed = "\n\n".join(prompt_parts)
         started = time.time()
         attempts: list[dict[str, Any]] = []
         rows = self._tui_dim("FH_TUI_ROWS", DEFAULT_ROWS, MIN_ROWS, MAX_ROWS)
@@ -5208,6 +7738,7 @@ class Service:
         cwd: str | None = None,
         model: str | None = None,
         limit_concurrency: bool = True,
+        extra_system: str | None = None,
     ) -> dict[str, Any]:
         """Run one prompt through an external headless CLI agent as a subagent."""
         label = agent_label(agent)
@@ -5226,8 +7757,12 @@ class Service:
             temp_dir = tempfile.mkdtemp(prefix=f"{agent}-", dir=str(root))
             work_dir = temp_dir
         stats = self.delegate_stats
-        role_prompt = SUBAGENT_ROLES[role_name]["prompt"]
-        composed = f"[Act as a {role_name} subagent. {role_prompt}]\n\n{prompt}"
+        role_prompt = self._external_role_prompt(role_name)
+        prompt_parts = [f"[Act as a {role_name} subagent. {role_prompt}]"]
+        if isinstance(extra_system, str) and extra_system.strip():
+            prompt_parts.append(extra_system.strip())
+        prompt_parts.append(prompt)
+        composed = "\n\n".join(prompt_parts)
         started = time.time()
         attempts: list[dict[str, Any]] = []
         async with self._delegate_slot(limit_concurrency):

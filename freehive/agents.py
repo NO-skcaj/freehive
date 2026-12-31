@@ -348,7 +348,17 @@ class CliAgentTask:
         if self.agent == "amp":
             return [binary, "-x", self.sent_prompt]
         if self.agent == "interpreter":
-            return [binary, "exec", self.sent_prompt]
+            # Project folders are often not Git repositories, and background
+            # tasks cannot answer interactive sandbox prompts. Allow running
+            # outside a Git repository and allow writes inside the workspace.
+            return [
+                binary,
+                "exec",
+                "--skip-git-repo-check",
+                "-s",
+                "workspace-write",
+                self.sent_prompt,
+            ]
         raise ValueError(f"unknown CLI agent '{self.agent}'")
 
     async def cancel(self) -> None:

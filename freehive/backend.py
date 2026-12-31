@@ -94,8 +94,37 @@ class NodeBridge:
         env = dict(os.environ)
         # Credentials travel only in the start message, never in the environment.
         for name in list(env):
-            if name.endswith("_API_KEY") and (
-                name.startswith(("FH_", "FREEHIVE_", "KILO_", "GROQ_", "CEREBRAS_", "OPENROUTER_", "OLLAMA_", "FREEBUFF_"))
+            if (name.endswith("_API_KEY") or name.endswith("_TOKEN")) and (
+                name.startswith(
+                    (
+                        "FH_",
+                        "FREEHIVE_",
+                        "KILO_",
+                        "GROQ_",
+                        "ZAI_",
+                        "QWEN_",
+                        "OPENROUTER_",
+                        "STENCIL_",
+                        "GEMINI_",
+                        "GOOGLE_",
+                        "COHERE_",
+                        "NVIDIA_",
+                        "CLOUDFLARE_",
+                        "SEA_LION_",
+                        "TYPHOON_",
+                        "OPENTYPHOON_",
+                        "FREEINFERENCE_",
+                        "OVHCLOUD_",
+                        "MIXLAYER_",
+                        "POLLINATIONS_",
+                        "AI_HORDE_",
+                        "DATABRICKS_",
+                        "NOVAI_",
+                        "AMP_",
+                        "OLLAMA_",
+                        "FREEBUFF_",
+                    )
+                )
             ):
                 env.pop(name, None)
         return env

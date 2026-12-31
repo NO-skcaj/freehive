@@ -9,7 +9,7 @@ from typing import Any, Iterable
 
 from .common import ACTIVE_STATUSES, QUEUED, iso_time
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -141,6 +141,73 @@ CREATE TABLE IF NOT EXISTS notifications (
     read_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_notifications_read ON notifications(read_at, seq);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    account TEXT NOT NULL,
+    source TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    first_seen REAL NOT NULL,
+    last_seen REAL,
+    UNIQUE(provider, account, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_slot ON api_keys(provider, account, active);
+
+CREATE TABLE IF NOT EXISTS metric_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    key_id TEXT,
+    provider TEXT,
+    model TEXT,
+    account TEXT,
+    agent TEXT,
+    role TEXT,
+    source TEXT NOT NULL,
+    project TEXT,
+    task_id TEXT,
+    run_id TEXT,
+    ok INTEGER NOT NULL DEFAULT 1,
+    error_type TEXT,
+    elapsed_ms INTEGER,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    total_tokens INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_metric_calls_ts ON metric_calls(ts);
+CREATE INDEX IF NOT EXISTS idx_metric_calls_provider_model ON metric_calls(provider, model);
+CREATE INDEX IF NOT EXISTS idx_metric_calls_key ON metric_calls(key_id);
+CREATE INDEX IF NOT EXISTS idx_metric_calls_project_task ON metric_calls(project, task_id);
+
+CREATE TABLE IF NOT EXISTS task_reviews (
+    id TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    finished_at REAL,
+    project TEXT,
+    task_id TEXT,
+    task_attempt INTEGER,
+    worker_provider TEXT,
+    worker_model TEXT,
+    worker_account TEXT,
+    worker_agent TEXT,
+    reviewer_provider TEXT,
+    reviewer_model TEXT,
+    reviewer_account TEXT,
+    reviewer_agent TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    correctness INTEGER,
+    completeness INTEGER,
+    instruction_following INTEGER,
+    overall REAL,
+    verdict TEXT,
+    summary TEXT,
+    issues TEXT,
+    error TEXT,
+    raw TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_task_reviews_status ON task_reviews(status, ts);
+CREATE INDEX IF NOT EXISTS idx_task_reviews_project_task ON task_reviews(project, task_id);
 """
 
 RUN_UPDATABLE = {

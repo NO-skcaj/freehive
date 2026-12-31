@@ -24,20 +24,25 @@ _ENV_KEY_PREFIXES = (
     "FREEHIVE_",
     "KILO_",
     "GROQ_",
-    "CEREBRAS_",
     "ZAI_",
-    "COMMAND_",
-    "COMMANDCODE_",
     "QWEN_",
-    "DASHSCOPE_",
     "OPENROUTER_",
     "STENCIL_",
-    "VENICE_",
     "GEMINI_",
     "GOOGLE_",
     "COHERE_",
     "NVIDIA_",
-    "SAMBANOVA_",
+    "CLOUDFLARE_",
+    "SEA_LION_",
+    "TYPHOON_",
+    "OPENTYPHOON_",
+    "FREEINFERENCE_",
+    "OVHCLOUD_",
+    "MIXLAYER_",
+    "POLLINATIONS_",
+    "AI_HORDE_",
+    "DATABRICKS_",
+    "NOVAI_",
     "AMP_",
     "OLLAMA_",
     "FREEBUFF_",
@@ -80,7 +85,7 @@ def _clean_env() -> dict[str, str]:
     # The tmux server inherits the environment of the client that starts it.
     # Never let provider/agent API keys reach that server or its panes.
     for name in list(env):
-        if name.endswith("_API_KEY") and name.startswith(_ENV_KEY_PREFIXES):
+        if (name.endswith("_API_KEY") or name.endswith("_TOKEN")) and name.startswith(_ENV_KEY_PREFIXES):
             env.pop(name, None)
     return env
 

@@ -26,6 +26,7 @@ import sys
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable
 
 from .common import (
@@ -40,6 +41,29 @@ from .webui import INDEX_HTML
 
 MAX_BODY = 4 * 1024 * 1024
 TERMINAL_RUN_STATUSES = ("succeeded", "failed", "cancelled", "interrupted")
+
+# Hive 3D: a separate Vite + Three.js project served locally at /hive3d/.
+HIVE3D_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".wasm": "application/wasm",
+    ".txt": "text/plain; charset=utf-8",
+}
+HIVE3D_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "connect-src 'self'; img-src 'self' data:; frame-ancestors 'self'"
+)
 
 
 class ApiError(Exception):
@@ -56,6 +80,41 @@ class ApiError(Exception):
             if key not in ("exit_code", "kind", "error"):
                 body[key] = value
         return body
+
+
+def hive3d_dist_dir() -> Path:
+    """Folder with the built Hive 3D bundle (override with FH_HIVE3D_DIR)."""
+    override = os.environ.get("FH_HIVE3D_DIR")
+    base = Path(override).expanduser() if override else Path(__file__).resolve().parent.parent / "hive3d" / "dist"
+    return base.resolve()
+
+
+def load_hive3d_asset(segs: list[str]) -> tuple[bytes, str]:
+    """Read one static Hive 3D file behind a path jail. Raises ApiError."""
+    root = hive3d_dist_dir()
+    if not (root / "index.html").is_file():
+        raise ApiError(
+            503,
+            "Hive 3D is not built",
+            {
+                "hint": "Run 'npm install' and 'npm run build' in the hive3d folder, "
+                "or set FH_HIVE3D_DIR to a built folder."
+            },
+            kind="hive3d_not_built",
+        )
+    rel = "index.html" if segs == ["hive3d"] else "/".join(segs[1:])
+    target = (root / rel).resolve()
+    try:
+        inside = os.path.commonpath([str(root), str(target)]) == str(root)
+    except ValueError:
+        inside = False
+    if not inside or not target.is_file():
+        raise ApiError(404, "not found", kind="not_found")
+    try:
+        body = target.read_bytes()
+    except OSError as exc:
+        raise ApiError(500, f"could not read Hive 3D asset: {exc}") from exc
+    return body, HIVE3D_TYPES.get(target.suffix.lower(), "application/octet-stream")
 
 
 def load_or_create_token(explicit: str | None = None) -> str:
@@ -125,7 +184,7 @@ def rpc(method: str, params: dict[str, Any] | None = None, timeout: float | None
             status = 409
         elif exc.kind == "timeout":
             status = 504
-        elif exc.kind in ("delegate_failed", "no_provider", "needs_key", "provider_disabled"):
+        elif exc.kind in ("delegate_failed", "no_provider", "needs_key", "needs_config", "provider_disabled"):
             status = 502
         elif exc.kind == "keystore_error":
             status = 503
@@ -292,6 +351,15 @@ def handle_get(app: WebServer, segs: list[str], query: dict[str, list[str]]) -> 
         return rpc("project.folders", folder_params)
     if len(segs) == 4 and segs[:2] == ["api", "projects"] and segs[3] == "plans":
         return rpc("project.plans", {"project": segs[2]})
+    if len(segs) == 4 and segs[:2] == ["api", "projects"] and segs[3] == "reviews":
+        params = {"project": segs[2]}
+        if query.get("task"):
+            params["task"] = query["task"][0]
+        if query.get("status"):
+            params["status"] = query["status"][0]
+        if query.get("limit"):
+            params["limit"] = query["limit"][0]
+        return rpc("project.task.review", params)
     if len(segs) == 3 and segs[:2] == ["api", "projects"]:
         return rpc("project.get", {"name": segs[2]})
     if segs == ["api", "instances"]:
@@ -405,15 +473,54 @@ def handle_post(app: WebServer, segs: list[str], body: dict[str, Any]) -> Any:
         return rpc("project.plan", params)
     if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "plan" and segs[4] == "cancel":
         return rpc("project.plan.cancel", {"project": segs[2]})
+    if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "plan" and segs[4] == "update":
+        params = {"project": segs[2]}
+        for key in (
+            "document",
+            "tasks",
+            "request",
+            "goal",
+            "summary",
+            "requirements",
+            "tests",
+        ):
+            if body.get(key) is not None:
+                params[key] = body[key]
+        return rpc("project.plan.update", params)
+    if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "plan" and segs[4] == "revise":
+        params = {"project": segs[2]}
+        for key in (
+            "feedback",
+            "instructions",
+            "message",
+            "document",
+            "tasks",
+            "request",
+            "goal",
+            "summary",
+            "requirements",
+            "tests",
+        ):
+            if body.get(key) is not None:
+                params[key] = body[key]
+        return rpc("project.plan.revise", params)
+    if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "plan" and segs[4] == "approve":
+        return rpc("project.plan.approve", {"project": segs[2]})
     if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "tasks" and segs[4] == "restart":
         params = {"project": segs[2]}
         task = body.get("task") if body.get("task") is not None else body.get("task_id")
         if task is not None:
             params["task"] = task
-        for key in ("dependents", "include_dependents", "failed", "all"):
+        for key in ("dependents", "include_dependents", "failed", "all", "feedback"):
             if body.get(key) is not None:
                 params[key] = body[key]
         return rpc("project.task.restart", params)
+    if len(segs) == 6 and segs[:2] == ["api", "projects"] and segs[3] == "tasks" and segs[5] == "review":
+        params = {"project": segs[2], "task": segs[4], "run": True}
+        for key in ("provider", "model", "reviewer_provider", "reviewer_model", "timeout"):
+            if body.get(key) is not None:
+                params[key] = body[key]
+        return rpc("project.task.review", params, timeout=300.0)
     if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "tasks" and segs[4] == "cancel":
         params = {"project": segs[2], "task": _require(body, "task")}
         return rpc("project.task.cancel", params)
@@ -463,7 +570,7 @@ def handle_post(app: WebServer, segs: list[str], body: dict[str, Any]) -> Any:
         params["at"] = _require(body, "at")
         return rpc("schedule.add", params)
     if segs == ["api", "providers", "test"]:
-        return rpc("providers.test", _optional(body, ("provider",)), timeout=120.0)
+        return rpc("providers.test", _optional(body, ("provider", "mode")), timeout=600.0)
     if segs == ["api", "providers", "reset"]:
         return rpc("providers.reset", _optional(body, ("provider",)))
     if segs == ["api", "auth", "set"]:
@@ -599,11 +706,15 @@ def make_handler(app: WebServer) -> type[BaseHTTPRequestHandler]:
                     200,
                     INDEX_HTML.encode("utf-8"),
                     "text/html; charset=utf-8",
-                    {"Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"},
+                    {"Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-src 'self'"},
                 )
                 return
             if method == "GET" and segs == ["favicon.ico"]:
                 self._send(204, b"", "image/x-icon")
+                return
+            if method == "GET" and segs[:1] == ["hive3d"]:
+                asset, content_type = load_hive3d_asset(segs)
+                self._send(200, asset, content_type, {"Content-Security-Policy": HIVE3D_CSP})
                 return
             body: dict[str, Any] | None = None
             if method == "POST":

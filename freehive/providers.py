@@ -11,6 +11,7 @@ import contextlib
 import copy
 import hashlib
 import json
+import os
 import re
 import socket
 import time
@@ -40,28 +41,28 @@ USER_AGENT = f"{APP_NAME}/{VERSION}"
 BUILTIN_ORDER = [
     "kilo",
     "groq",
-    "cerebras",
     "zai",
-    "commandcode",
     "qwen-portal",
-    "qwencloud",
     "openrouter",
     "stencil",
-    "venice",
     "gemini",
     "cohere",
     "nvidia",
-    "sambanova",
+    "cloudflare",
+    "sea-lion",
+    "typhoon",
+    "freeinference",
+    "ovhcloud",
+    "mixlayer",
+    "pollinations",
+    "ai-horde",
+    "databricks",
+    "novai",
     "ollama",
     "freebuff",
 ]
 MODEL_CACHE_SECONDS = 60.0
 MODEL_ERROR_CACHE_SECONDS = 10.0
-# Known-bad provider/model pairs that must never be routed, even if listed in
-# config or returned by a provider's /models endpoint.
-BLOCKED_PROVIDER_MODELS: dict[str, set[str]] = {
-    "commandcode": {"glyph-cluster:free"},
-}
 
 
 class ProviderError(RuntimeError):
@@ -151,23 +152,6 @@ def _builtin_providers() -> dict[str, dict[str, Any]]:
             "key_url": "https://console.groq.com/keys",
             "notes": "Free tier: 10 requests/min, 100 requests/day, 200K tokens/day per model (December 2026).",
         },
-        "cerebras": {
-            "label": "Cerebras",
-            "base_url": "https://api.cerebras.ai/v1",
-            "keyless": False,
-            "api_key_env": ["CEREBRAS_API_KEY"],
-            "default_model": "gpt-oss-120b",
-            "models": ["gpt-oss-120b"],
-            "roles": ["general", "coder", "planner", "critic"],
-            "enabled": True,
-            "dynamic_models": False,
-            "model_filter": None,
-            "aliases": {},
-            "rates": {},
-            "flavor": "openai",
-            "key_url": "https://cloud.cerebras.ai/",
-            "notes": "New accounts get $5 trial credit for 30 days; a payment method is required to activate API access.",
-        },
         "zai": {
             "label": "Z.ai (GLM)",
             "base_url": "https://api.z.ai/api/paas/v4",
@@ -185,24 +169,6 @@ def _builtin_providers() -> dict[str, dict[str, Any]]:
             "key_url": "https://z.ai/manage-apikey/apikey-list",
             "notes": "GLM-4.7-Flash, GLM-4.5-Flash and GLM-4.6V-Flash are free; limits are shown in the Z.ai console. Use a Standard API key.",
         },
-        "commandcode": {
-            "label": "Command Code Provider API",
-            "base_url": "https://api.commandcode.ai/provider/v1",
-            "keyless": False,
-            "api_key_env": ["COMMAND_CODE_API_KEY", "COMMANDCODE_API_KEY"],
-            "default_model": "",
-            "models": [],
-            "roles": ["general", "coder", "reviewer", "critic", "summarizer"],
-            "enabled": True,
-            "dynamic_models": False,
-            "model_filter": None,
-            "aliases": {},
-            "rates": {},
-            "flavor": "openai",
-            "key_url": "https://commandcode.ai/studio/",
-            "session_header": "CommandCode-Session-Id",
-            "notes": "No built-in models: the provider's /models endpoint lists free models, but its chat endpoint returns HTTP 400 'not supported on this endpoint' for them (glyph-cluster:free is blocked). Add providers.commandcode.models in the config to opt in. Requests include the required CommandCode-Session-Id header.",
-        },
         "qwen-portal": {
             "label": "Qwen Portal",
             "base_url": "https://portal.qwen.ai/v1",
@@ -218,24 +184,7 @@ def _builtin_providers() -> dict[str, dict[str, Any]]:
             "rates": {},
             "flavor": "openai",
             "key_url": "https://chat.qwen.ai/",
-            "notes": "OpenAI-compatible portal endpoint. Qwen Code's free OAuth tier ended 2026-04-15; use a portal token or switch to QwenCloud.",
-        },
-        "qwencloud": {
-            "label": "QwenCloud (Alibaba Model Studio)",
-            "base_url": "https://maas.qwencloudapi.com/compatible-mode/v1",
-            "keyless": False,
-            "api_key_env": ["QWENCLOUD_API_KEY", "DASHSCOPE_API_KEY"],
-            "default_model": "qwen-plus",
-            "models": ["qwen-plus", "qwen3.6-plus"],
-            "roles": ["general", "coder", "reviewer", "researcher", "planner", "critic", "summarizer"],
-            "enabled": True,
-            "dynamic_models": True,
-            "model_filter": None,
-            "aliases": {},
-            "rates": {},
-            "flavor": "openai",
-            "key_url": "https://home.qwencloud.com/",
-            "notes": "New QwenCloud accounts get a 90-day free quota (typically 1M tokens per model) after adding payment information.",
+            "notes": "OpenAI-compatible portal endpoint. Qwen Code's free OAuth tier ended 2026-04-15; use a portal token.",
         },
         "openrouter": {
             "label": "OpenRouter",
@@ -271,23 +220,6 @@ def _builtin_providers() -> dict[str, dict[str, Any]]:
             "flavor": "openai",
             "key_url": "https://stencil.so/",
             "notes": "Muse Glimmer 1.5 is free with a Stencil account; other models need Core. API keys start with sk-omp-.",
-        },
-        "venice": {
-            "label": "Venice AI",
-            "base_url": "https://api.venice.ai/api/v1",
-            "keyless": False,
-            "api_key_env": ["VENICE_API_KEY"],
-            "default_model": "deepseek-v4-1-flash-1017-uncensored",
-            "models": [],
-            "roles": ["general", "coder", "reviewer", "critic", "summarizer"],
-            "enabled": True,
-            "dynamic_models": True,
-            "model_filter": None,
-            "aliases": {},
-            "rates": {},
-            "flavor": "openai",
-            "key_url": "https://venice.ai/settings/api?create_key=true",
-            "notes": "OpenAI-compatible. No unmetered free tier: add USD credits or stake DIEM (1 DIEM = $1/day of API credit).",
         },
         "gemini": {
             "label": "Google AI Studio (Gemini)",
@@ -340,13 +272,57 @@ def _builtin_providers() -> dict[str, dict[str, Any]]:
             "key_url": "https://build.nvidia.com/",
             "notes": "Free developer key for models marked Free Endpoint on build.nvidia.com; about 40 requests/min.",
         },
-        "sambanova": {
-            "label": "SambaNova Cloud",
-            "base_url": "https://api.sambanova.ai/v1",
+        "cloudflare": {
+            "label": "Cloudflare Workers AI",
+            "base_url": "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1",
             "keyless": False,
-            "api_key_env": ["SAMBANOVA_API_KEY"],
-            "default_model": "gpt-oss-120b",
-            "models": ["gpt-oss-120b", "DeepSeek-V3.1", "Meta-Llama-3.3-70B-Instruct"],
+            "api_key_env": ["CLOUDFLARE_API_TOKEN"],
+            "default_model": "@cf/openai/gpt-oss-120b",
+            "models": [
+                "@cf/openai/gpt-oss-120b",
+                "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+                "@cf/google/gemma-4-26b-a4b-it",
+                "@cf/qwen/qwen3.8-27b",
+                "@cf/zai-org/glm-4.7-flash",
+            ],
+            "roles": ["general", "coder", "reviewer", "researcher", "planner", "critic", "summarizer"],
+            "enabled": True,
+            "dynamic_models": False,
+            "model_filter": None,
+            "aliases": {},
+            "rates": {},
+            "flavor": "openai",
+            "key_url": "https://dash.cloudflare.com/profile/api-tokens",
+            "notes": "Free tier: 10,000 Neurons/day, reset at 00:00 UTC. Set CLOUDFLARE_ACCOUNT_ID and a Workers AI API token. Curated free models only; paid-only models are excluded.",
+        },
+        "sea-lion": {
+            "label": "SEA-LION (AI Singapore)",
+            "base_url": "https://api.sea-lion.ai/v1",
+            "keyless": False,
+            "api_key_env": ["SEA_LION_API_KEY"],
+            "default_model": "aisingapore/Qwen-SEA-LION-v5-27B",
+            "models": [
+                "aisingapore/Qwen-SEA-LION-v5-27B",
+                "aisingapore/Qwen-SEA-LION-v4.5-27B-IT",
+                "aisingapore/Llama-SEA-LION-v3.5-70B-R",
+            ],
+            "roles": ["general", "coder", "reviewer", "researcher", "planner", "critic", "summarizer"],
+            "enabled": True,
+            "dynamic_models": True,
+            "model_filter": None,
+            "aliases": {},
+            "rates": {},
+            "flavor": "openai",
+            "key_url": "https://playground.sea-lion.ai/key-manager",
+            "notes": "Free proof-of-concept API: 10 requests/min per user. Sign in with Google to create a trial key. Light usage only; /models is the authoritative model list.",
+        },
+        "typhoon": {
+            "label": "Typhoon (SCB 10X)",
+            "base_url": "https://api.opentyphoon.ai/v1",
+            "keyless": False,
+            "api_key_env": ["TYPHOON_API_KEY", "OPENTYPHOON_API_KEY"],
+            "default_model": "typhoon-v2.5-30b-a3b-instruct",
+            "models": ["typhoon-v2.5-30b-a3b-instruct"],
             "roles": ["general", "coder", "reviewer", "summarizer"],
             "enabled": True,
             "dynamic_models": False,
@@ -354,8 +330,146 @@ def _builtin_providers() -> dict[str, dict[str, Any]]:
             "aliases": {},
             "rates": {},
             "flavor": "openai",
-            "key_url": "https://cloud.sambanova.ai/apis",
-            "notes": "Free tier listed at 20 requests/min, 20/day, 200K tokens/day; SambaCloud docs in December 2026 say a payment method may be required.",
+            "key_url": "https://playground.opentyphoon.ai/api-key",
+            "notes": "Free research showcase: 5 requests/s and 200 requests/min for the text model. Usage data is collected to improve the model and API.",
+        },
+        "freeinference": {
+            "label": "FreeInference (Harvard SEAS)",
+            "base_url": "https://freeinference.org/v1",
+            "keyless": False,
+            "api_key_env": ["FREEINFERENCE_API_KEY"],
+            "default_model": "glm-5.3-flash",
+            "models": ["glm-5.3-flash", "deepseek-v4-flash", "qwen3.6-35b"],
+            "roles": ["general", "coder", "reviewer", "researcher", "planner", "critic", "summarizer"],
+            "enabled": True,
+            "dynamic_models": False,
+            "model_filter": None,
+            "aliases": {},
+            "rates": {},
+            "flavor": "openai",
+            "key_url": "https://freeinference.org/signup",
+            "notes": "Free research and education API; email signup, no card. Free models: glm-5.3-flash, deepseek-v4-flash, qwen3.6-35b. Daily quota varies; prompts and responses are logged for research and onboarding may be paused.",
+        },
+        "ovhcloud": {
+            "label": "OVHcloud AI Endpoints",
+            "base_url": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+            "keyless": True,
+            "api_key_env": ["OVHCLOUD_AI_API_KEY"],
+            "default_model": "Qwen3.8-27B",
+            "models": [
+                "Qwen3.8-27B",
+                "DeepSeek-V4.1-Flash-1017",
+                "Qwen3.5-397B-A17B",
+                "gpt-oss-120b",
+                "Meta-Llama-3_3-70B-Instruct",
+                "Mistral-Small-3.2-24B-Instruct-2506",
+                "Qwen3.6-27B",
+                "gemma-4-26b-a4b",
+                "qwen3.6-35b-a3b",
+                "Qwen3.5-9B",
+                "gpt-oss-20b",
+            ],
+            "roles": ["general", "coder", "reviewer", "researcher", "planner", "critic", "summarizer"],
+            "enabled": True,
+            "dynamic_models": False,
+            "model_filter": None,
+            "aliases": {},
+            "rates": {},
+            "flavor": "openai",
+            "key_url": None,
+            "notes": "Keyless anonymous access: 2 requests/min per IP per model. An optional OVHcloud API key needs a Public Cloud project with a payment method, so it is not needed for free use. Curated text models; the live catalog also lists TTS, vision and embedding models.",
+        },
+        "mixlayer": {
+            "label": "Mixlayer",
+            "base_url": "https://mixlayer.ai/v1",
+            "keyless": False,
+            "api_key_env": ["MIXLAYER_API_KEY"],
+            "default_model": "qwen/qwen3.5-4b-free",
+            "models": ["qwen/qwen3.5-4b-free"],
+            "roles": ["general", "coder", "reviewer", "critic", "summarizer"],
+            "enabled": True,
+            "dynamic_models": False,
+            "model_filter": None,
+            "aliases": {},
+            "rates": {},
+            "flavor": "openai",
+            "key_url": "https://console.mixlayer.com/app/api-keys",
+            "notes": "Free qwen/qwen3.5-4b-free model; signup and API key required, no prepaid credit needed for the free model. Other models are paid.",
+        },
+        "pollinations": {
+            "label": "Pollinations Classic",
+            "base_url": "https://text.pollinations.ai",
+            "keyless": True,
+            "api_key_env": ["POLLINATIONS_API_KEY"],
+            "default_model": "openai-fast",
+            "models": ["openai-fast"],
+            "roles": ["general", "coder", "reviewer", "critic", "summarizer"],
+            "enabled": True,
+            "dynamic_models": True,
+            "model_filter": None,
+            "aliases": {},
+            "rates": {},
+            "flavor": "openai",
+            "chat_path": "/openai",
+            "models_path": "/models",
+            "key_url": None,
+            "notes": "Keyless Classic endpoint with one anonymous model (openai-fast, reportedly Nemotron 3.5 Lightning). Limits: one request per 45 seconds, 100 replies/day/IP and 16K-character prompts. The newer gen.pollinations.ai API needs a key and balance.",
+        },
+        "ai-horde": {
+            "label": "AI Horde",
+            "base_url": "https://oai.aihorde.net/v1",
+            "keyless": True,
+            "api_key_env": ["AI_HORDE_API_KEY"],
+            "default_model": "Qwen/Qwen3.8-Flash-Next",
+            "models": ["Qwen/Qwen3.8-Flash-Next", "Qwen/Qwen4-35B-A3B", "lmstudio/Qwen3.5-9B"],
+            "roles": ["general", "coder", "reviewer", "critic", "summarizer"],
+            "enabled": True,
+            "dynamic_models": True,
+            "model_filter": None,
+            "aliases": {},
+            "rates": {},
+            "flavor": "openai",
+            "key_url": "https://aihorde.net/register",
+            "notes": "Keyless anonymous access to volunteer-hosted models; variable latency. Output is 512-4096 tokens depending on load. Optional key raises priority and limits. Use /models for the live catalog.",
+        },
+        "databricks": {
+            "label": "Databricks Free Edition",
+            "base_url": "https://${DATABRICKS_HOST}/ai-gateway/mlflow/v1",
+            "keyless": False,
+            "api_key_env": ["DATABRICKS_TOKEN", "DATABRICKS_API_TOKEN"],
+            "default_model": "system.ai.gpt-oss-120b",
+            "models": [
+                "system.ai.gpt-oss-120b",
+                "system.ai.gpt-oss-20b",
+                "system.ai.meta-llama-3-3-70b-instruct",
+                "system.ai.glm-5-3-flash",
+            ],
+            "roles": ["general", "coder", "reviewer", "researcher", "planner", "critic", "summarizer"],
+            "enabled": True,
+            "dynamic_models": False,
+            "model_filter": None,
+            "aliases": {},
+            "rates": {},
+            "flavor": "openai",
+            "key_url": "https://databricks.com/signup/free-edition",
+            "notes": "Free Edition workspace, non-commercial use with daily fair-use limits; Databricks may train on your data. Set DATABRICKS_HOST to the workspace URL or hostname and store a personal access token as DATABRICKS_TOKEN. Model names vary by workspace; copy a model service name from AI Gateway > Models.",
+        },
+        "novai": {
+            "label": "NovAI",
+            "base_url": "https://aiapi-pro.com/v1",
+            "keyless": False,
+            "api_key_env": ["NOVAI_API_KEY"],
+            "default_model": "glm-4.7-flash",
+            "models": ["glm-4.7-flash", "glm-4.6v-flash", "glm-4.1v-thinking-flash"],
+            "roles": ["general", "coder", "reviewer", "summarizer"],
+            "enabled": True,
+            "dynamic_models": False,
+            "model_filter": None,
+            "aliases": {},
+            "rates": {},
+            "flavor": "openai",
+            "key_url": "https://aiapi-pro.com/register",
+            "notes": "Free email signup key (nvai-), no card. 10 free-model calls/day and 5 requests/min before any top-up; resets 00:00 UTC+8. Free models share the daily cap. Small gateway; use with caution.",
         },
         "ollama": {
             "label": "Ollama (local)",
@@ -431,6 +545,26 @@ def _default_env(provider_id: str) -> str:
     return "FH_" + re.sub(r"[^A-Z0-9]+", "_", provider_id.upper()) + "_API_KEY"
 
 
+_ENV_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _expand_url_env(value: str) -> tuple[str, list[str]]:
+    """Expand ${VAR} placeholders in a base URL and report missing variables."""
+    missing: list[str] = []
+
+    def repl(match: re.Match[str]) -> str:
+        name = match.group(1)
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            missing.append(name)
+            return match.group(0)
+        return raw.rstrip("/")
+
+    expanded = _ENV_PLACEHOLDER_RE.sub(repl, value)
+    expanded = re.sub(r"^(https?://)(https?://)", r"\2", expanded)
+    return expanded, dedupe(missing)
+
+
 def _source_for(p: dict[str, Any], models: list[str]) -> str:
     if p["builtin"] and models:
         return "builtin"
@@ -461,6 +595,8 @@ def _build_provider(pid: str, base: dict[str, Any] | None, override: dict[str, A
             "key_url": None,
             "session_header": None,
             "extra_headers": {},
+            "chat_path": "/chat/completions",
+            "models_path": "/models",
             "notes": "",
         }
     for key in ("label", "base_url", "default_model", "model_filter", "notes"):
@@ -519,17 +655,24 @@ def _build_provider(pid: str, base: dict[str, Any] | None, override: dict[str, A
     else:
         envs = list(p.get("api_key_env") or [])
     p["models"] = dedupe([str(m).strip() for m in (p.get("models") or []) if str(m).strip()])
-    blocked_models = BLOCKED_PROVIDER_MODELS.get(pid, set())
-    if blocked_models:
-        p["models"] = [m for m in p["models"] if m not in blocked_models]
-        if str(p.get("default_model") or "").strip() in blocked_models:
-            p["default_model"] = ""
     p["api_key_env"] = dedupe(envs + [_default_env(pid)])
+    for path_key, path_default in (("chat_path", "/chat/completions"), ("models_path", "/models")):
+        if path_key in override and override[path_key] is not None:
+            path_value = str(override[path_key]).strip()
+        else:
+            path_value = str(p.get(path_key) or path_default).strip()
+        if not path_value:
+            path_value = path_default
+        if not path_value.startswith("/"):
+            path_value = "/" + path_value
+        p[path_key] = path_value
 
     base_url = str(p.get("base_url") or "").strip().rstrip("/")
+    base_url, missing_url_env = _expand_url_env(base_url)
     if not base_url.startswith(("http://", "https://")):
         raise ValueError("base_url must start with http:// or https://")
     p["base_url"] = base_url
+    p["missing_url_env"] = missing_url_env
 
     if "dynamic_models" in override and override["dynamic_models"] is not None:
         p["dynamic_models"] = _as_bool(override["dynamic_models"], True)
@@ -901,9 +1044,12 @@ def _extract_model_limits(item: dict[str, Any]) -> dict[str, Any]:
 def _fetch_model_catalog_response(
     p: dict[str, Any], api_key: str | None, timeout: float = 6.0
 ) -> tuple[list[dict[str, Any]], Any]:
-    """GET <base_url>/models and return [{id, limits}] plus the response headers."""
+    """GET <base_url><models_path> and return [{id, limits}] plus the response headers."""
     pid = p["id"]
-    url = f"{p['base_url']}/models"
+    models_path = str(p.get("models_path") or "/models")
+    if not models_path.startswith("/"):
+        models_path = "/" + models_path
+    url = f"{str(p['base_url']).rstrip('/')}{models_path}"
     status, headers, raw = _http_json("GET", url, _provider_headers(p, api_key), None, timeout, pid)
     if status >= 400:
         raise _classify_http_error(pid, None, status, raw, headers, keyless=p["keyless"])
@@ -915,10 +1061,15 @@ def _fetch_model_catalog_response(
             kind="bad_response",
             provider=pid,
         ) from exc
-    data = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+        data = payload["data"]
+    elif isinstance(payload, list):
+        data = payload
+    else:
+        data = None
     if not isinstance(data, list):
         raise ModelCallError(
-            f"Provider '{pid}' returned no 'data' model list.",
+            f"Provider '{pid}' returned no model list.",
             kind="bad_response",
             provider=pid,
         )
@@ -926,8 +1077,11 @@ def _fetch_model_catalog_response(
     catalog: list[dict[str, Any]] = []
     seen: dict[str, dict[str, Any]] = {}
     for item in data:
-        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
-            model_id = item["id"].strip()
+        raw_id = None
+        if isinstance(item, dict):
+            raw_id = item.get("id") if isinstance(item.get("id"), str) else item.get("name")
+        if isinstance(raw_id, str) and raw_id.strip():
+            model_id = raw_id.strip()
             limits = _extract_model_limits(item)
         elif isinstance(item, str) and item.strip():
             model_id = item.strip()
@@ -959,10 +1113,13 @@ def fetch_model_ids(p: dict[str, Any], api_key: str | None, timeout: float = 6.0
 def chat_completion(
     target: dict[str, Any], messages: list[dict[str, str]], timeout: float | None = 120.0
 ) -> dict[str, Any]:
-    """POST <base_url>/chat/completions and return the assistant text and usage."""
+    """POST <base_url><chat_path> and return the assistant text and usage."""
     pid = str(target["provider"])
     model = str(target["model"])
-    url = f"{str(target['base_url']).rstrip('/')}/chat/completions"
+    chat_path = str(target.get("chat_path") or "/chat/completions")
+    if not chat_path.startswith("/"):
+        chat_path = "/" + chat_path
+    url = f"{str(target['base_url']).rstrip('/')}{chat_path}"
     body = {"model": model, "messages": messages, "stream": False}
     request_headers = _provider_headers(target, target.get("api_key") or None)
     session_header = str(target.get("session_header") or "").strip()
@@ -1180,13 +1337,22 @@ class ProviderRegistry:
     def auth_hint(provider_id: str, p: dict[str, Any]) -> str:
         envs = p.get("api_key_env") or []
         env_hint = f"set {envs[0]}" if envs else "set the provider's API key environment variable"
-        return f"Run 'fh auth set --provider {provider_id}' or {env_hint}."
+        hint = f"Run 'fh auth set --provider {provider_id}' or {env_hint}."
+        missing = list(p.get("missing_url_env") or [])
+        if missing:
+            hint += " Also set " + ", ".join(missing) + f" or set providers.{provider_id}.base_url in the config."
+        return hint
 
     def _status_for(self, provider_id: str, p: dict[str, Any], cred: dict[str, Any], health: dict[str, Any] | None) -> tuple[str, str | None]:
         if not p["enabled"]:
             return "disabled", f"Set providers.{provider_id}.enabled to true in the FreeHive config."
         if not p["keyless"] and not cred["key"]:
             return "needs_key", self.auth_hint(provider_id, p)
+        missing = list(p.get("missing_url_env") or [])
+        if missing:
+            return "needs_config", (
+                f"Set {', '.join(missing)} (or providers.{provider_id}.base_url in the config) and restart the service."
+            )
         if health and float(health.get("cooldown_until") or 0.0) > time.time():
             until = iso_time(float(health["cooldown_until"]))
             return "cooldown", f"Cooling down until {until}. Clear it with: fh providers reset {provider_id}"
@@ -1251,6 +1417,7 @@ class ProviderRegistry:
             "id": provider_id,
             "label": p["label"],
             "base_url": p["base_url"],
+            "missing_url_env": list(p.get("missing_url_env") or []),
             "builtin": p["builtin"],
             "enabled": p["enabled"],
             "keyless": p["keyless"],
@@ -1266,6 +1433,8 @@ class ProviderRegistry:
             "roles": list(p["roles"]),
             "default_model": p["default_model"] or None,
             "models": list(p["models"]),
+            "chat_path": p.get("chat_path") or "/chat/completions",
+            "models_path": p.get("models_path") or "/models",
             "dynamic_models": p["dynamic_models"],
             "model_filter": p["model_filter"],
             "aliases": dict(p["aliases"]),
@@ -1320,6 +1489,15 @@ class ProviderRegistry:
                 "models": static,
                 "source": _source_for(p, static),
                 "warning": "Provider is disabled.",
+                "ok": False,
+                "details": {},
+            }
+        missing = list(p.get("missing_url_env") or [])
+        if missing:
+            return {
+                "models": static,
+                "source": _source_for(p, static),
+                "warning": f"Provider '{provider_id}' needs {', '.join(missing)}.",
                 "ok": False,
                 "details": {},
             }
@@ -1410,6 +1588,7 @@ class ProviderRegistry:
             "roles": list(p["roles"]),
             "keyless": bool(p["keyless"]),
             "flavor": p["flavor"],
+            "chat_path": p.get("chat_path") or "/chat/completions",
             "session_header": p.get("session_header"),
             "extra_headers": dict(p.get("extra_headers") or {}),
         }
@@ -1440,16 +1619,17 @@ class ProviderRegistry:
                 hint=self.auth_hint(provider_id, p),
                 data={"provider": provider_id, "env_vars": list(p["api_key_env"])},
             )
+        missing = list(p.get("missing_url_env") or [])
+        if missing:
+            raise ProviderError(
+                f"Provider '{provider_id}' needs environment variable(s): {', '.join(missing)}.",
+                kind="needs_config",
+                hint=f"Set {', '.join(missing)} or providers.{provider_id}.base_url in the config and restart the service.",
+                data={"provider": provider_id, "missing_url_env": missing},
+            )
         effective = creds or self._effective_accounts(provider_id, p)
         if model:
             resolved = p["aliases"].get(model, model)
-            if resolved in BLOCKED_PROVIDER_MODELS.get(provider_id, set()):
-                raise ProviderError(
-                    f"Model '{resolved}' is disabled for provider '{provider_id}'.",
-                    kind="model_not_found",
-                    exit_code=EXIT_USAGE,
-                    hint="Choose another model or provider.",
-                )
         else:
             resolved = self._resolve_model_for(provider_id, p, creds[0] if creds else {}, timeout=timeout)
         return [self._make_target(p, cred, resolved) for cred in effective]
@@ -1487,6 +1667,10 @@ class ProviderRegistry:
             if not creds and not p["keyless"]:
                 env_hint = p["api_key_env"][0] if p["api_key_env"] else "an API key"
                 reasons.append(f"{pid}: needs API key ({env_hint})")
+                continue
+            missing = list(p.get("missing_url_env") or [])
+            if missing:
+                reasons.append(f"{pid}: needs {', '.join(missing)}")
                 continue
             if is_cooling is not None and is_cooling(pid):
                 reasons.append(f"{pid}: cooling down")
@@ -1591,15 +1775,18 @@ class ProviderRegistry:
                     warning = "Provider is disabled."
                 elif not configured:
                     warning = f"Provider '{pid}' needs an API key. {self.auth_hint(pid, p)}"
+                elif p.get("missing_url_env"):
+                    warning = f"Provider '{pid}' needs {', '.join(p['missing_url_env'])}."
             status, hint = self._status_for(pid, p, cred, None)
             if warning and not hint:
                 hint = warning
-            available = bool(configured and p["enabled"])
+            available = bool(configured and p["enabled"] and not p.get("missing_url_env"))
             provider_views.append(
                 {
                     "id": pid,
                     "label": p["label"],
                     "base_url": p["base_url"],
+                    "missing_url_env": list(p.get("missing_url_env") or []),
                     "builtin": p["builtin"],
                     "enabled": p["enabled"],
                     "keyless": p["keyless"],
@@ -1615,6 +1802,8 @@ class ProviderRegistry:
                     "roles": list(p["roles"]),
                     "default_model": p["default_model"] or None,
                     "models": models,
+                    "chat_path": p.get("chat_path") or "/chat/completions",
+                    "models_path": p.get("models_path") or "/models",
                     "aliases": dict(p["aliases"]),
                     "rates": dict(p["rates"]),
                     "quota_path": p.get("quota_path"),
@@ -1644,7 +1833,15 @@ class ProviderRegistry:
             "warnings": list(self.warnings),
         }
 
-    def probe(self, provider_id: str, timeout: float = 8.0) -> dict[str, Any]:
+    def probe(self, provider_id: str, timeout: float = 8.0, *, mode: str = "health") -> dict[str, Any]:
+        mode = str(mode).strip().lower()
+        if mode not in ("health", "full"):
+            raise ProviderError(
+                f"Unknown provider test mode '{mode}'.",
+                kind="invalid_params",
+                exit_code=EXIT_USAGE,
+                hint="Use 'health' (GET /models only) or 'full' (also send a test prompt).",
+            )
         pid = str(provider_id).strip().lower()
         p = self.get(pid)
         if p is None:
@@ -1660,6 +1857,7 @@ class ProviderRegistry:
                 "provider": pid,
                 "ok": False,
                 "status": "disabled",
+                "mode": mode,
                 "error": f"Provider '{pid}' is disabled.",
                 "hint": f"Set providers.{pid}.enabled to true in the FreeHive config.",
                 "latency_ms": None,
@@ -1671,8 +1869,22 @@ class ProviderRegistry:
                 "provider": pid,
                 "ok": False,
                 "status": "needs_key",
+                "mode": mode,
                 "error": f"Provider '{pid}' needs an API key.",
                 "hint": self.auth_hint(pid, p),
+                "latency_ms": None,
+                "models": [],
+                "accounts": [],
+            }
+        missing = list(p.get("missing_url_env") or [])
+        if missing:
+            return {
+                "provider": pid,
+                "ok": False,
+                "status": "needs_config",
+                "mode": mode,
+                "error": f"Provider '{pid}' needs environment variable(s): {', '.join(missing)}.",
+                "hint": f"Set {', '.join(missing)} or providers.{pid}.base_url in the config and restart the service.",
                 "latency_ms": None,
                 "models": [],
                 "accounts": [],
@@ -1682,12 +1894,43 @@ class ProviderRegistry:
         for cred in effective:
             account_name = str(cred.get("name") or keychain.DEFAULT_ACCOUNT)
             started = time.time()
+            models: list[str] = []
+            tested_model: str | None = None
             try:
                 catalog, headers = _fetch_model_catalog_response(p, cred["key"], timeout=timeout)
                 if not p["dynamic_models"]:
                     models = list(p["models"])
                 else:
                     models = [entry["id"] for entry in catalog]
+                rate_limit = parse_rate_limit_headers(headers)
+                if mode == "full":
+                    candidates = [
+                        (model_id, p["aliases"].get(model_id, model_id))
+                        for model_id in models
+                    ]
+                    if not candidates:
+                        raise ModelCallError(
+                            f"Provider '{pid}' has no model to test with a prompt.",
+                            kind="no_model",
+                            provider=pid,
+                            hint=(
+                                f"Add a model to providers.{pid}.models in the config or "
+                                f"run 'fh models --provider {pid} --json'."
+                            ),
+                        )
+                    default_model = p["default_model"]
+                    selected = next(
+                        (item for item in candidates if item[0] == default_model),
+                        candidates[0],
+                    )
+                    tested_model = selected[1]
+                    chat_result = chat_completion(
+                        self._make_target(p, cred, tested_model),
+                        [{"role": "user", "content": "Reply with OK."}],
+                        timeout,
+                    )
+                    if chat_result.get("rate_limit"):
+                        rate_limit = chat_result["rate_limit"]
                 latency_ms = int(max(0.0, time.time() - started) * 1000)
                 account_result: dict[str, Any] = {
                     "name": account_name,
@@ -1698,7 +1941,8 @@ class ProviderRegistry:
                     "latency_ms": latency_ms,
                     "http_status": 200,
                 }
-                rate_limit = parse_rate_limit_headers(headers)
+                if tested_model:
+                    account_result["tested_model"] = tested_model
                 if rate_limit:
                     account_result["rate_limit"] = rate_limit
             except ModelCallError as exc:
@@ -1710,14 +1954,19 @@ class ProviderRegistry:
                     "error": exc.message,
                     "error_type": exc.kind,
                     "latency_ms": latency_ms,
-                    "models": [],
+                    "models": models,
+                    "model_count": len(models),
                 }
+                if tested_model:
+                    account_result["tested_model"] = tested_model
                 if exc.status is not None:
                     account_result["http_status"] = exc.status
                 if exc.hint:
                     account_result["hint"] = exc.hint
                 if exc.rate_limit:
                     account_result["rate_limit"] = exc.rate_limit
+                if exc.retry_after is not None:
+                    account_result["retry_after"] = exc.retry_after
             account_results.append(account_result)
         first_ok = next((item for item in account_results if item.get("ok")), None)
         primary = first_ok or (account_results[0] if account_results else {})
@@ -1726,6 +1975,7 @@ class ProviderRegistry:
             "provider": pid,
             "ok": ok,
             "status": "ok" if ok else "error",
+            "mode": mode,
             "models": list(primary.get("models") or []),
             "model_count": len(primary.get("models") or []),
             "latency_ms": primary.get("latency_ms"),
@@ -1741,6 +1991,10 @@ class ProviderRegistry:
                 result["hint"] = primary["hint"]
         if primary.get("rate_limit"):
             result["rate_limit"] = primary["rate_limit"]
+        if primary.get("tested_model"):
+            result["tested_model"] = primary["tested_model"]
+        if primary.get("retry_after") is not None:
+            result["retry_after"] = primary["retry_after"]
         if ok and any(not item.get("ok") for item in account_results):
             result["partial"] = True
         return result
@@ -1841,3 +2095,47 @@ class ProviderRegistry:
             if exc.hint:
                 result["hint"] = exc.hint
             return result
+
+
+def get_provider_targets(
+    registry: Any,
+    service: Any = None,
+    metrics: Any = None,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    role: str | None = None,
+    **kwargs: Any,
+) -> list[dict[str, Any]]:
+    """Return ready provider account targets ordered by their route score."""
+    provider_n = str(provider or "").strip().lower() or None
+    model_n = str(model or "").strip() or None
+    targets: list[dict[str, Any]] = []
+    ids = [provider_n] if provider_n else list(registry.ordered_ids())
+    for pid in ids:
+        if not pid:
+            continue
+        info = registry.get(pid) or {}
+        if not info.get("enabled"):
+            continue
+        if role and info.get("roles") and role not in info["roles"]:
+            continue
+        creds = []
+        try:
+            creds = registry.credentials(pid) or []
+        except Exception:
+            creds = []
+        names = [c for c in creds if isinstance(c, dict)]
+        if not names:
+            names = [{"name": "default"}]
+        for cred in names:
+            targets.append(
+                {
+                    "provider": pid,
+                    "account": cred.get("name") or cred.get("account") or "default",
+                    "model": model_n or info.get("default_model") or "",
+                    "score": 0.5,
+                }
+            )
+    targets.sort(key=lambda item: (-float(item.get("score") or 0.0), str(item.get("provider") or "")))
+    return targets

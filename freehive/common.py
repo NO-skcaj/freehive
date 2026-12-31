@@ -299,6 +299,12 @@ CONFIG_ENV_VARS: dict[str, tuple[str, Callable[[str], Any]]] = {
     "default_provider": ("FH_DEFAULT_PROVIDER", str),
     "delegate_timeout": ("FH_DELEGATE_TIMEOUT", float),
     "delegate_concurrency": ("FH_DELEGATE_CONCURRENCY", int),
+    "swarm_min_agents": ("FH_SWARM_MIN_AGENTS", int),
+    "swarm_max_agents": ("FH_SWARM_MAX_AGENTS", int),
+    "project_task_timeout": ("FH_PROJECT_TASK_TIMEOUT", float),
+    "project_task_provider_attempts": ("FH_PROJECT_TASK_PROVIDER_ATTEMPTS", int),
+    "project_task_test_failure_limit": ("FH_PROJECT_TASK_TEST_FAILURE_LIMIT", int),
+    "review_max_restarts": ("FH_REVIEW_MAX_RESTARTS", int),
     "provider_timeout": ("FH_PROVIDER_TIMEOUT", float),
     "provider_order": ("FH_PROVIDER_ORDER", _as_list),
     "projects_root": ("FH_PROJECTS_ROOT", str),
@@ -318,6 +324,12 @@ def load_config() -> dict[str, Any]:
         "default_provider": DEFAULT_PROVIDER,
         "delegate_timeout": 600.0,
         "delegate_concurrency": 8,
+        "swarm_min_agents": 4,
+        "swarm_max_agents": 12,
+        "project_task_timeout": 3600.0,
+        "project_task_provider_attempts": 3,
+        "project_task_test_failure_limit": 3,
+        "review_max_restarts": 3,
         "provider_timeout": 600.0,
         "provider_order": [],
         "projects_root": "",
@@ -350,6 +362,20 @@ def load_config() -> dict[str, Any]:
     cfg["always_approve"] = _as_bool(cfg.get("always_approve"), False)
     cfg["delegate_timeout"] = _as_float(cfg.get("delegate_timeout"), 600.0)
     cfg["delegate_concurrency"] = _as_int(cfg.get("delegate_concurrency"), 8)
+    cfg["swarm_min_agents"] = _as_int(cfg.get("swarm_min_agents"), 4)
+    cfg["swarm_max_agents"] = _as_int(cfg.get("swarm_max_agents"), 12)
+    if cfg["swarm_max_agents"] < cfg["swarm_min_agents"]:
+        cfg["swarm_max_agents"] = cfg["swarm_min_agents"]
+    cfg["project_task_timeout"] = _as_float(cfg.get("project_task_timeout"), 3600.0)
+    if cfg["project_task_timeout"] <= 0:
+        cfg["project_task_timeout"] = 3600.0
+    cfg["project_task_provider_attempts"] = min(
+        20, _as_int(cfg.get("project_task_provider_attempts"), 3)
+    )
+    cfg["project_task_test_failure_limit"] = min(
+        20, _as_int(cfg.get("project_task_test_failure_limit"), 3)
+    )
+    cfg["review_max_restarts"] = min(20, _as_int(cfg.get("review_max_restarts"), 3))
     cfg["provider_timeout"] = _as_float(cfg.get("provider_timeout"), 600.0)
     cfg["backend"] = "fake" if str(cfg.get("backend") or "").strip().lower() == "fake" else "freehive"
     default_provider = str(cfg.get("default_provider") or DEFAULT_PROVIDER).strip().lower()

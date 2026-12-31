@@ -270,11 +270,27 @@ class FakeTui:
             summary = json.dumps(
                 {
                     "summary": "Fake TUI plan: build the demo.",
+                    "requirements": ["The planned task returns a result."],
+                    "tests": [
+                        {
+                            "name": "planned task result",
+                            "type": "answer",
+                            "requirement": 1,
+                        }
+                    ],
                     "tasks": [
                         {
                             "title": "TUI planned task",
                             "prompt": "TUI_TASK: do the work for FAKE_PLAN.",
                             "role": "coder",
+                            "requirements": ["The worker returns a result for the task."],
+                            "tests": [
+                                {
+                                    "name": "worker result",
+                                    "type": "answer",
+                                    "requirement": 1,
+                                }
+                            ],
                         }
                     ],
                 }

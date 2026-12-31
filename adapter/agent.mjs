@@ -916,6 +916,9 @@ async function callModel(target, messages, scope = "main") {
   if (abortController.signal.aborted) controller.abort();
   else abortController.signal.addEventListener("abort", onAbort, { once: true });
   const baseUrl = String(target.baseUrl || "").replace(/\/+$/, "");
+  const rawChatPath = typeof target.chatPath === "string" && target.chatPath ? target.chatPath : "/chat/completions";
+  const chatPath = rawChatPath.startsWith("/") ? rawChatPath : `/${rawChatPath}`;
+  const chatUrl = `${baseUrl}${chatPath}`;
   const headers = { "Content-Type": "application/json", Accept: "application/json" };
   if (target.apiKey) headers.Authorization = `Bearer ${target.apiKey}`;
   let response;
@@ -923,7 +926,7 @@ async function callModel(target, messages, scope = "main") {
   const started = Date.now();
   try {
     try {
-      response = await fetch(`${baseUrl}/chat/completions`, {
+      response = await fetch(chatUrl, {
         method: "POST",
         headers,
         body: JSON.stringify({ model: target.model, messages, stream: false }),
@@ -1168,6 +1171,10 @@ function validateTargets(list) {
     if (!/^https?:\/\//.test(baseUrl)) continue;
     if (typeof t.model !== "string" || !t.model) continue;
     const apiKey = typeof t.apiKey === "string" ? t.apiKey : typeof t.api_key === "string" ? t.api_key : "";
+    const rawChatPath =
+      typeof t.chatPath === "string" ? t.chatPath : typeof t.chat_path === "string" ? t.chat_path : "/chat/completions";
+    let chatPath = rawChatPath.trim() || "/chat/completions";
+    if (!chatPath.startsWith("/")) chatPath = `/${chatPath}`;
     normalized.push({
       provider: t.provider,
       label: typeof t.label === "string" && t.label ? t.label : t.provider,
@@ -1175,6 +1182,7 @@ function validateTargets(list) {
       apiKey,
       account: typeof t.account === "string" ? t.account : "",
       model: t.model,
+      chatPath,
       roles: Array.isArray(t.roles) ? t.roles : ["general"],
     });
   }
@@ -1196,6 +1204,7 @@ async function handleStart(msg) {
         baseUrl: cfg.baseUrl,
         apiKey: cfg.apiKey || "",
         model: cfg.model,
+        chatPath: "/chat/completions",
         roles: ["general"],
       },
     ];

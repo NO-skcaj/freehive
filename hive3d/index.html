@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FreeHive Hive 3D</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='11' fill='%233ddc84'/%3E%3C/svg%3E">
+</head>
+<body>
+<div id="app">
+  <canvas id="scene" aria-label="3D view of FreeHive project workers"></canvas>
+  <div id="ui">
+    <header class="topbar">
+      <div class="brand"><span class="dot"></span>Hive 3D<small>FreeHive Projects</small></div>
+      <label class="picker">
+        <span class="sr-only">Project</span>
+        <select id="project-select" aria-label="Project" disabled></select>
+      </label>
+      <span id="conn-pill" class="pill">connecting…</span>
+      <div class="top-actions">
+        <button id="btn-explore" class="primary" type="button" title="Walk around in first person (V)">Explore</button>
+        <button id="btn-map" type="button" title="Open the full campus map (M)">Map</button>
+        <button id="btn-projects" type="button" title="Open the Project Console (P)">Projects</button>
+        <button id="btn-fullscreen" type="button" title="Toggle fullscreen (F)" aria-pressed="false">Fullscreen</button>
+        <button id="btn-reset" type="button" title="Reset the camera">Reset view</button>
+        <a id="classic-link" class="btn" href="/#projects" target="_top">Classic view</a>
+      </div>
+    </header>
+
+    <aside id="legend" class="card legend" aria-label="Project status and zones">
+      <div class="project-head">
+        <div class="project-title">
+          <h1 id="project-name">Loading…</h1>
+          <p id="project-desc" class="muted"></p>
+        </div>
+        <span id="plan-pill" class="pill">…</span>
+      </div>
+      <div id="plan-meta" class="small muted"></div>
+      <div class="progress" aria-hidden="true"><span id="progress-bar"></span></div>
+      <div id="legend-rows" class="legend-rows"></div>
+      <div id="unassigned" class="small muted"></div>
+    </aside>
+
+    <section id="worker-card" class="card worker-card" hidden aria-live="polite">
+      <div class="wc-head">
+        <span id="wc-dot" class="zone-dot"></span>
+        <h2 id="wc-name"></h2>
+        <span id="wc-state" class="pill"></span>
+        <button id="wc-close" type="button" aria-label="Close worker details">×</button>
+      </div>
+      <div id="wc-route" class="wc-route mono small"></div>
+      <dl class="kv">
+        <dt>Role</dt><dd id="wc-role"></dd>
+        <dt>Agent</dt><dd id="wc-agent"></dd>
+        <dt>Place</dt><dd id="wc-place"></dd>
+        <dt>Current task</dt><dd id="wc-task"></dd>
+      </dl>
+      <div id="wc-error" class="alert bad" hidden></div>
+
+      <div class="wc-interact">
+        <div id="wc-speech" class="agent-speech" hidden></div>
+        <p id="wc-speech-hint" class="small muted">Talk, cheer or high-five this agent. They react in the world.</p>
+        <div class="wc-interact-actions">
+          <button id="wc-talk" type="button" class="primary">Talk</button>
+          <button id="wc-cheer" type="button">Cheer</button>
+          <button id="wc-highfive" type="button">High-five</button>
+          <span id="wc-highfives" class="small muted"></span>
+        </div>
+        <div class="wc-task-actions">
+          <button id="wc-retry" type="button" class="warn-btn" hidden>Retry task</button>
+          <button id="wc-cancel" type="button" class="danger-btn" hidden>Cancel task</button>
+        </div>
+        <div id="wc-action-note" class="small muted"></div>
+      </div>
+
+      <div class="wc-tasks">
+        <h3>Assigned tasks</h3>
+        <ul id="wc-task-list"></ul>
+        <div id="wc-task-more" class="small muted"></div>
+      </div>
+      <div class="wc-actions">
+        <button id="wc-focus" class="primary" type="button">Focus worker</button>
+        <span id="wc-close-hint" class="small muted">Click empty ground to deselect</span>
+      </div>
+    </section>
+
+    <div id="hint" class="hint">Drag to orbit · Scroll to zoom · Click a worker · Explore to walk</div>
+
+    <div id="explore-stats" class="explore-stats card" hidden>
+      <div class="hud-cell hud-area"><span class="hud-label">Area</span><strong id="hud-area">Arrival Plaza</strong></div>
+      <div class="hud-cell"><span class="hud-label">Speed</span><strong id="hud-speed">0.0 m/s</strong></div>
+      <div class="hud-cell"><span class="hud-label">Move</span><strong id="hud-chain">grounded</strong></div>
+    </div>
+
+    <div id="crosshair" class="crosshair" hidden aria-hidden="true"><span></span></div>
+    <div id="interact-prompt" class="interact-prompt" hidden></div>
+
+    <div id="lock-prompt" class="lock-prompt card" hidden>
+      <strong>Click to look around</strong>
+      <p class="small muted">WASD move · Shift sprint · Ctrl slide · Space hop · E talk, open a computer or open the console</p>
+      <button id="btn-capture" type="button" class="primary">Capture mouse</button>
+    </div>
+
+    <div id="explore-hint" class="hint explore-hint" hidden>WASD move · Shift sprint · Ctrl slide · Space hop / hold to bhop · Mouse look · E talk / computer / console · M map · P projects · F fullscreen · Esc release</div>
+
+    <div id="minimap-card" class="minimap-card card" hidden>
+      <div class="minimap-head"><span>Minimap</span><button id="btn-minimap-map" type="button" class="link-btn">Full map (M)</button></div>
+      <canvas id="minimap" width="320" height="300" aria-label="Minimap of the Hive 3D campus"></canvas>
+    </div>
+
+    <div id="map-overlay" class="overlay map-overlay" hidden>
+      <section class="map-panel card" role="dialog" aria-modal="true" aria-labelledby="map-title">
+        <div class="map-head">
+          <div>
+            <h2 id="map-title">Campus map</h2>
+            <p id="map-sub" class="small muted">Seven areas plus campus buildings in the Hive 3D world.</p>
+          </div>
+          <button id="map-close" type="button" aria-label="Close map">×</button>
+        </div>
+        <div class="map-body">
+          <div class="map-canvas-wrap">
+            <canvas id="full-map" width="1000" height="940" aria-label="Full map of the Hive 3D campus with all areas"></canvas>
+          </div>
+          <aside class="map-side">
+            <div id="map-areas" class="map-areas"></div>
+            <p id="map-legend-note" class="small muted map-legend-note">Click an area on the map or in this list to travel there.</p>
+          </aside>
+        </div>
+      </section>
+    </div>
+
+    <div id="computer-overlay" class="overlay computer-overlay" hidden>
+      <section class="computer-panel card" role="dialog" aria-modal="true" aria-labelledby="computer-title">
+        <div class="computer-head">
+          <span id="computer-dot" class="zone-dot"></span>
+          <div class="computer-heading">
+            <h2 id="computer-title">Agent computer</h2>
+            <p id="computer-sub" class="small muted"></p>
+          </div>
+          <span id="computer-state" class="pill"></span>
+          <button id="computer-close" type="button" aria-label="Close agent computer">×</button>
+        </div>
+        <div id="computer-note" class="console-note small" hidden></div>
+        <div id="computer-body" class="computer-body">
+          <div class="computer-cols">
+            <section class="computer-section">
+              <h3>Working on</h3>
+              <div id="computer-task" class="computer-task"></div>
+              <h3 class="computer-subhead">Current activity</h3>
+              <ul id="computer-activity" class="computer-list computer-activity"></ul>
+            </section>
+            <section class="computer-section">
+              <h3>Agent and route</h3>
+              <dl id="computer-meta" class="kv computer-kv"></dl>
+            </section>
+          </div>
+          <section class="computer-section" id="computer-prompt-section">
+            <h3>Task instructions (prompt)</h3>
+            <pre id="computer-prompt" class="computer-pre"></pre>
+          </section>
+          <div class="computer-cols">
+            <section class="computer-section">
+              <h3>Requirements</h3>
+              <ul id="computer-requirements" class="computer-list"></ul>
+            </section>
+            <section class="computer-section">
+              <h3>Checks and files</h3>
+              <ul id="computer-tests" class="computer-list"></ul>
+              <ul id="computer-files" class="computer-list computer-files"></ul>
+            </section>
+          </div>
+          <section class="computer-section" id="computer-output-section">
+            <h3>Latest output</h3>
+            <pre id="computer-output" class="computer-pre"></pre>
+          </section>
+          <div id="computer-alert" class="alert bad" hidden></div>
+          <section class="computer-section" id="computer-other-section" hidden>
+            <h3>Other tasks for this agent</h3>
+            <ul id="computer-other" class="computer-list"></ul>
+          </section>
+        </div>
+      </section>
+    </div>
+
+    <div id="console-overlay" class="overlay console-overlay" hidden>
+      <section class="console-panel card" role="dialog" aria-modal="true" aria-labelledby="console-title">
+        <div class="console-head">
+          <div>
+            <h2 id="console-title">Project Console</h2>
+            <p id="console-sub" class="small muted">Plan work, manage agents and create projects.</p>
+          </div>
+          <button id="console-close" type="button" aria-label="Close project console">×</button>
+        </div>
+        <div id="console-note" class="console-note small" hidden></div>
+        <div class="console-body">
+          <section class="console-section">
+            <h3>Plan</h3>
+            <div id="console-plan-state" class="small muted"></div>
+            <div id="console-plan-actions" class="console-actions">
+              <button id="console-approve-btn" type="button" class="primary" hidden>Approve plan &amp; start</button>
+              <button id="console-stop-btn" type="button" class="danger-btn" hidden>Stop plan</button>
+            </div>
+            <label class="field" for="console-goal">Instructions for the orchestrator</label>
+            <textarea id="console-goal" rows="3" placeholder="Describe what you want the project to become..."></textarea>
+            <div class="console-row">
+              <button id="console-plan-btn" type="button" class="primary">Plan &amp; delegate</button>
+              <span class="small muted">The orchestrator drafts a plan for review. Tasks start after you approve.</span>
+            </div>
+            <label class="field" for="console-feedback">Ask the AI to revise the plan</label>
+            <div class="console-row">
+              <input id="console-feedback" type="text" placeholder="Tell the AI what to change in the plan...">
+              <button id="console-revise-btn" type="button">Revise plan</button>
+            </div>
+          </section>
+          <section class="console-section">
+            <h3>Agents <span id="console-agent-count" class="small muted"></span></h3>
+            <div id="console-agents" class="console-agents"></div>
+            <div class="console-grid">
+              <label class="field">Name<input id="console-agent-name" type="text" placeholder="worker-1"></label>
+              <label class="field">Agent
+                <select id="console-agent-type">
+                  <option value="freehive">freehive (provider)</option>
+                  <option value="freebuff-tui">freebuff-tui (Freebuff TUI)</option>
+                  <option value="omp">omp (CLI/TUI)</option>
+                  <option value="amp">amp (Amp CLI)</option>
+                  <option value="interpreter">interpreter (Open Interpreter)</option>
+                </select>
+              </label>
+              <label class="field">Role<input id="console-agent-role" type="text" value="general" placeholder="general"></label>
+            </div>
+            <div class="console-row">
+              <button id="console-agent-btn" type="button">Add agent</button>
+            </div>
+          </section>
+          <section class="console-section">
+            <h3>New project</h3>
+            <label class="field" for="console-new-name">Name</label>
+            <input id="console-new-name" type="text" placeholder="my-project">
+            <label class="field" for="console-new-desc">Description</label>
+            <input id="console-new-desc" type="text" placeholder="What is this project about?">
+            <div class="console-row">
+              <button id="console-create-btn" type="button" class="primary">Create project</button>
+              <span class="small muted">Creates a folder in the FreeHive projects root.</span>
+            </div>
+          </section>
+          <section class="console-section">
+            <h3>Selected project</h3>
+            <div id="console-project-info" class="small muted"></div>
+            <div class="console-row">
+              <a id="console-classic" class="btn" href="/#projects" target="_top">Open in Projects</a>
+              <button id="console-remove-btn" type="button" class="danger-btn">Remove project</button>
+            </div>
+          </section>
+        </div>
+      </section>
+    </div>
+
+    <div id="state-overlay" class="overlay" hidden>
+      <div class="state-box">
+        <h2 id="state-title"></h2>
+        <p id="state-text" class="muted"></p>
+        <form id="token-form" class="token-form" hidden>
+          <label class="field" for="token-input">Web token</label>
+          <div class="row">
+            <input id="token-input" type="password" autocomplete="off" placeholder="Token from fh web">
+            <button class="primary" type="submit">Open 3D view</button>
+          </div>
+          <p class="small muted">Use the token from the URL printed by <code>fh web</code>, or from the <code>web.token</code> file in the FreeHive data folder.</p>
+        </form>
+        <div id="state-actions" class="state-actions"></div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" hidden></div>
+  </div>
+</div>
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>

@@ -1147,10 +1147,10 @@ async def cmd_providers_list(args: argparse.Namespace, json_mode: bool) -> int:
 
 
 async def cmd_providers_test(args: argparse.Namespace, json_mode: bool) -> int:
-    params: dict[str, Any] = {}
+    params: dict[str, Any] = {"mode": getattr(args, "mode", "health")}
     if args.provider:
         params["provider"] = args.provider
-    res = await rpc_call("providers.test", params, timeout=120.0)
+    res = await rpc_call("providers.test", params, timeout=600.0)
     results = res.get("results") or []
     if json_mode:
         if res.get("ok"):
@@ -1167,7 +1167,10 @@ async def cmd_providers_test(args: argparse.Namespace, json_mode: bool) -> int:
     for r in results:
         line = f"{r.get('provider')}: {r.get('status')}"
         if r.get("ok"):
-            line += f" ({r.get('model_count', len(r.get('models') or []))} models, {r.get('latency_ms')} ms)"
+            line += f" ({r.get('model_count', len(r.get('models') or []))} models, {r.get('latency_ms')} ms"
+            if r.get("tested_model"):
+                line += f", prompt: {r['tested_model']}"
+            line += ")"
         elif r.get("error"):
             line += f" - {r.get('error')}"
         human(line)
@@ -1921,7 +1924,7 @@ def guide_data() -> dict[str, Any]:
         "version": VERSION,
         "purpose": "Aggregate free-tier OpenAI-compatible LLM APIs and expose them as subagents for AI agents.",
         "concepts": {
-            "provider": "A free LLM API endpoint or a keyless agentic provider. Built-ins: kilo, groq, cerebras, zai, commandcode, qwen-portal, qwencloud, openrouter, stencil, venice, gemini, cohere, nvidia, sambanova, ollama, freebuff, and freebuff-tui (agentic, installed Freebuff TUI, no key). Custom providers come from the FreeHive config. API keys are managed with fh auth or the web dashboard (fh web).",
+            "provider": "A free LLM API endpoint or a keyless agentic provider. Built-ins: kilo, groq, zai, qwen-portal, openrouter, stencil, gemini, cohere, nvidia, cloudflare, sea-lion, typhoon, freeinference, ovhcloud, mixlayer, pollinations, ai-horde, databricks, novai, ollama, freebuff, and freebuff-tui (agentic, installed Freebuff TUI, no key). Custom providers come from the FreeHive config. API keys are managed with fh auth or the web dashboard (fh web).",
             "agentic_provider": "A keyless installed agent exposed as a provider. Freebuff TUI (freebuff-tui) is the built-in agentic provider: it uses its own Freebuff login, needs no API key, and runs through fh run, fh send or fh delegate with --provider freebuff-tui or --agent freebuff-tui.",
             "target": "One provider plus model. Use it directly or as a subagent.",
             "delegate": "One-shot blocking subagent call. Returns the answer directly. No workspace tools.",
@@ -1949,7 +1952,7 @@ def guide_data() -> dict[str, Any]:
         ],
         "commands": [
             {"command": f"{CLI_NAME} providers list", "purpose": "Show provider status, keys, and cooldowns."},
-            {"command": f"{CLI_NAME} providers test [provider]", "purpose": "Probe provider endpoints and models."},
+            {"command": f"{CLI_NAME} providers test [provider] [--mode health|full]", "purpose": "Probe provider endpoints and models. health checks GET /models only; full also sends a test prompt to one model."},
             {"command": f"{CLI_NAME} providers reset [provider]", "purpose": "Clear provider cooldowns."},
             {"command": f"{CLI_NAME} models [--provider P] [--refresh]", "purpose": "List free models across providers."},
             {"command": f"{CLI_NAME} limits [--provider P] [--refresh]", "purpose": "Show full model usage limits: provider quotas, captured rate-limit headers and model context/output limits."},
@@ -2129,8 +2132,14 @@ def build_parser() -> Parser:
     sub_p = p_prov.add_subparsers(dest="providers_command", metavar="<action>")
     sub_p.required = True
     sub_p.add_parser("list", help="List providers with status, credentials and cooldowns")
-    p = sub_p.add_parser("test", help="Probe provider endpoints and list live models")
+    p = sub_p.add_parser("test", help="Test provider health or send a test prompt")
     p.add_argument("provider", nargs="?")
+    p.add_argument(
+        "--mode",
+        choices=("health", "full"),
+        default="health",
+        help="health checks GET /models only; full also sends a test prompt to one model (default: health)",
+    )
     p = sub_p.add_parser("reset", help="Clear provider cooldowns")
     p.add_argument("provider", nargs="?")
 

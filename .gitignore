@@ -31,6 +31,14 @@ htmlcov/
 **/dist/
 *.tsbuildinfo
 
+# Hive 3D is served prebuilt by freehive.web
+!hive3d/dist/
+!hive3d/dist/**
+
 # Editor/OS noise
 .DS_Store
 *.swp
+
+# Test backups
+*.bak
+*.new.bak

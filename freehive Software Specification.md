@@ -107,18 +107,23 @@ Built-in providers, in default auto-routing order:
 | --- | --- | --- | --- | --- |
 | `kilo` | `https://ai-gateway.kilo.ai/api/v1` | keyless (optional key) | `KILO_API_KEY` | static; default `nvidia/nemotron-3.5-lightning:free` |
 | `groq` | `https://api.groq.com/openai/v1` | required | `GROQ_API_KEY` | default `openai/gpt-oss-120b`; free tier limits |
-| `cerebras` | `https://api.cerebras.ai/v1` | required | `CEREBRAS_API_KEY` | default `gpt-oss-120b`; trial credit, payment method required |
 | `zai` | `https://api.z.ai/api/paas/v4` | required | `ZAI_API_KEY`, `ZAI_GLM_API_KEY` | free `glm-4.7-flash` (default), `glm-4.5-flash`, `glm-4.6v-flash` |
-| `commandcode` | `https://api.commandcode.ai/provider/v1` | required | `COMMAND_CODE_API_KEY`, `COMMANDCODE_API_KEY` | no built-in models: its free models fail with HTTP 400 `not supported on this endpoint`, and `glyph-cluster:free` is blocked; add `providers.commandcode.models` to opt in; sends `CommandCode-Session-Id` header |
 | `qwen-portal` | `https://portal.qwen.ai/v1` | required | `QWEN_PORTAL_API_KEY`, `QWEN_API_KEY` | `coder-model` (default), `vision-model`; free OAuth ended 2026-04-15 |
-| `qwencloud` | `https://maas.qwencloudapi.com/compatible-mode/v1` | required | `QWENCLOUD_API_KEY`, `DASHSCOPE_API_KEY` | dynamic; default `qwen-plus`; 90-day free quota |
 | `openrouter` | `https://openrouter.ai/api/v1` | required | `OPENROUTER_API_KEY` | dynamic, filtered to `:free`; quota `/key` |
 | `stencil` | `https://cloud.stencil.so/v1` | required | `STENCIL_API_KEY` | default free `meta/muse-glimmer-1.5` |
-| `venice` | `https://api.venice.ai/api/v1` | required | `VENICE_API_KEY` | dynamic; no unmetered free tier (credits or DIEM) |
 | `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | required | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | Google AI Studio free tier |
 | `cohere` | `https://api.cohere.ai/compatibility/v1` | required | `COHERE_API_KEY` | trial key: 1,000 calls/month |
 | `nvidia` | `https://integrate.api.nvidia.com/v1` | required | `NVIDIA_API_KEY`, `NVIDIA_NIM_API_KEY` | NVIDIA NIM free developer credits |
-| `sambanova` | `https://api.sambanova.ai/v1` | required | `SAMBANOVA_API_KEY` | free tier; payment method may be required |
+| `cloudflare` | `https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1` | required | `CLOUDFLARE_API_TOKEN` | static free models; default `@cf/openai/gpt-oss-120b`; set `CLOUDFLARE_ACCOUNT_ID`; 10,000 Neurons/day |
+| `sea-lion` | `https://api.sea-lion.ai/v1` | required | `SEA_LION_API_KEY` | dynamic; default `aisingapore/Qwen-SEA-LION-v5-27B`; free POC key 10 RPM |
+| `typhoon` | `https://api.opentyphoon.ai/v1` | required | `TYPHOON_API_KEY`, `OPENTYPHOON_API_KEY` | default `typhoon-v2.5-30b-a3b-instruct`; free research showcase |
+| `freeinference` | `https://freeinference.org/v1` | required | `FREEINFERENCE_API_KEY` | free `glm-5.3-flash` (default), `deepseek-v4-flash`, `qwen3.6-35b`; email signup; logged for research |
+| `ovhcloud` | `https://oai.endpoints.kepler.ai.cloud.ovh.net/v1` | keyless (optional key) | `OVHCLOUD_AI_API_KEY` | anonymous 2 requests/min per model; default `Qwen3.8-27B`; curated text models |
+| `mixlayer` | `https://mixlayer.ai/v1` | required | `MIXLAYER_API_KEY` | free `qwen/qwen3.5-4b-free` (default) |
+| `pollinations` | `https://text.pollinations.ai` | keyless | `POLLINATIONS_API_KEY` | Classic endpoint; `openai-fast` (default); `chat_path=/openai`; 45 s gap, 100 replies/day/IP |
+| `ai-horde` | `https://oai.aihorde.net/v1` | keyless (optional key) | `AI_HORDE_API_KEY` | dynamic anonymous volunteer models; default `Qwen/Qwen3.8-Flash-Next` |
+| `databricks` | `https://${DATABRICKS_HOST}/ai-gateway/mlflow/v1` | required | `DATABRICKS_TOKEN`, `DATABRICKS_API_TOKEN` | Free Edition, non-commercial, daily fair-use limits, data may train models; set `DATABRICKS_HOST`; model availability varies |
+| `novai` | `https://aiapi-pro.com/v1` | required | `NOVAI_API_KEY` | free `glm-4.7-flash` (default), `glm-4.6v-flash`, `glm-4.1v-thinking-flash`; email signup; 10 calls/day, 5 RPM |
 | `ollama` | `http://127.0.0.1:11434/v1` | keyless | `OLLAMA_API_KEY` | dynamic local models |
 | `freebuff` | `https://api.freebuff.page/v1` | required | `FREEBUFF_FREE_API_KEY` | static catalog with aliases; gateway returned HTTP 404 in December 2026 |
 | `freebuff-tui` | agentic (local Freebuff TUI) | keyless | — | installed Freebuff TUI; uses its own Freebuff login and no API key |
@@ -134,8 +139,10 @@ continue to use HTTP providers only. The user MAY define custom
 providers and override built-ins in `providers` in the config file. A provider
 SHALL have a `base_url`; custom providers MAY set `keyless`, `api_key_env`,
 static `models`, `default_model`, `dynamic_models`, `model_filter`, `roles`,
-`key_url`, `session_header`, `extra_headers`, and `enabled`. Invalid entries
-SHALL be skipped with a warning.
+`key_url`, `session_header`, `extra_headers`, `chat_path`, `models_path`, and
+`enabled`. `base_url` MAY contain `${VAR}` placeholders expanded from the
+environment; a missing variable SHALL set the provider status to
+`needs_config`. Invalid entries SHALL be skipped with a warning.
 
 Credentials SHALL be resolved from a mode-`0600` local JSON keystore file
 under the data directory (`<data_dir>/keystore.json`, or `FH_KEYSTORE_FILE`;
@@ -153,8 +160,8 @@ responses, or the Freebuff TUI environment.
 
 - `--provider auto` (default) SHALL build ordered targets from
   `provider_order`, then the built-in order, then remaining custom providers,
-  skipping disabled, missing-key, cooling-down, and model-less providers, and
-  SHALL report skip reasons when no target remains. Each provider SHALL emit
+  skipping disabled, missing-key, missing-config, cooling-down, and model-less
+  providers, and SHALL report skip reasons when no target remains. Each provider SHALL emit
   one target per stored account, ordered default first then named accounts.
 - `--provider <id>` SHALL build one target per account for that provider, ignore
   cooldown, try the accounts in order, and disable fallback to other providers.
@@ -162,10 +169,18 @@ responses, or the Freebuff TUI environment.
   Without `--model`, a provider uses its default or first available model.
 - `fh delegate` and coding runs SHALL fail over across the targets from `auto`
   (and across accounts of an explicit provider) on model-call errors before
-  reporting failure. `fh providers test` SHALL probe every account. For a
-  static provider, the test result model list SHALL contain the provider's
-  configured models only, excluding paid or unsupported models from `/models`;
-  dynamic providers SHALL report their filtered live models.
+  reporting failure. `fh providers test` SHALL probe every account and SHALL
+  support two modes. `health` (the default) checks the provider model list
+  endpoint (`models_path`, default `/models`) only. `full` checks that endpoint
+  and also sends a short prompt request to at least one model per account (the
+  default model, or the first available model). A full test SHALL fail with
+  `no_model` when no usable model exists.
+  For a static provider, the test result model list SHALL contain the
+  provider's configured models only, excluding paid or unsupported models from
+  the live list; dynamic providers SHALL report their filtered live models.
+  Model lists MAY be a JSON array or an object with a `data` array; model IDs
+  SHALL come from `id` or `name`. Chat requests SHALL use `chat_path` (default
+  `/chat/completions`) appended to `base_url`.
 - The service SHALL track provider health in memory, per account for
   rate-limit/auth/quota errors and per provider for network/timeout/server
   errors: HTTP 429 uses `Retry-After` or exponential backoff; auth/quota errors
@@ -178,7 +193,7 @@ responses, or the Freebuff TUI environment.
 
 | Command | Behavior |
 | --- | --- |
-| `fh providers list` / `test [id]` / `reset [id]` | Inspect providers, probe endpoints and live models, clear cooldowns |
+| `fh providers list` / `test [id] [--mode health\|full]` / `reset [id]` | Inspect providers, test endpoints (`health` checks the model list path, default `/models`; `full` also sends a test prompt to one model) and live models, clear cooldowns |
 | `fh models [--provider P] [--refresh]` | List provider/model pairs |
 | `fh limits [--provider P] [--refresh]` | Show provider quotas, captured rate-limit headers and model context/output limits |
 | `fh diagnostics <session>` | Show full diagnostics for a session or run |
@@ -238,14 +253,19 @@ rate-limit headers, and headers SHALL NOT include credentials.
   normal `freehive` instance SHALL accept `--provider freebuff-tui` on `fh run`,
   `fh send` and schedules (and on `instance create` / project agents), and
   `fh providers test freebuff-tui` SHALL check the installed binary instead of
-  an HTTP endpoint. Runs started this way SHALL use the same TUI pipeline as
+  an HTTP endpoint in either mode. Runs started this way SHALL use the same
+  TUI pipeline as
   `--agent freebuff-tui` and keep no API key requirement.
 - An instance created with `--agent freebuff-tui` SHALL execute runs through
   the installed `freebuff` CLI in the workspace. The service SHALL start the
   TUI in a PTY, wait for its prompt box, type the prompt, poll Freebuff's chat
   log (`projects/<workspace>/chats/<timestamp>/chat-messages.json`) until an
   assistant message is marked complete, and return that text as the answer.
-  `tool` blocks in the chat SHALL become `tool_call` / `tool_result` events, and
+  Each TUI task SHALL read only the chat log created after its own session
+  started, SHALL claim that chat while active, and SHALL ignore existing chats
+  and chats claimed by parallel tasks. Interrupted messages SHALL NOT be
+  accepted as final answers. `tool` blocks in the chat SHALL become
+  `tool_call` / `tool_result` events, and
   `write_file`-style input paths SHALL become `changed_files`. `tui_session`
   events SHALL identify the live session. Provider/model overrides SHALL be
   rejected for `freebuff-tui` instances. `fh send` SHALL include earlier turns
@@ -256,7 +276,12 @@ rate-limit headers, and headers SHALL NOT include credentials.
   headless CLI binary. `omp` SHALL run JSON event mode with the prompt on stdin,
   accept an optional `--model` selector, map token usage/tool events, and
   report changed files; `amp` SHALL run `amp -x <prompt>` and receive only its
-  own `AMP_API_KEY`; `interpreter` SHALL run `interpreter exec <prompt>`.
+  own `AMP_API_KEY`; `interpreter` SHALL run `interpreter exec --skip-git-repo-check -s workspace-write <prompt>` so it can run in project folders that are not Git repositories and write inside the workspace.
+  External agents SHALL run with the selected workspace folder as their
+  working directory, including project workers configured with `agent:
+  freehive` and an external provider such as `freebuff-tui`. Project task
+  prompts for external agents SHALL include the workspace note and allow direct
+  file edits.
   Managed provider keys SHALL be passed to `omp`/`interpreter` through the
   child environment and redacted from stored events and errors. Binary
   overrides SHALL be `FH_OMP_BIN`, `FH_AMP_BIN`, `FH_INTERPRETER_BIN`.
@@ -288,10 +313,24 @@ rate-limit headers, and headers SHALL NOT include credentials.
   `freebuff` (FreeBuff, the most powerful available LLM: the FreeBuff API with
   its highest-rated model when ready, otherwise the installed Freebuff TUI) and
   SHALL be configurable per project with an optional model. Starting a plan
-  SHALL be non-blocking, record `running` then `succeeded`/`failed`, parse   the orchestrator JSON plan (`summary` and `tasks[]`), automatically add a
+  SHALL be non-blocking: it SHALL record `planning` while the orchestrator
+  writes the plan, parse the orchestrator JSON plan (`summary`, required
+  markdown `document`, `requirements`, `tests` and `tasks[]`), and stop at
+  `awaiting_approval` with no tasks running. The plan document SHALL restate
+  the request and list the ordered steps the orchestrator will take, with
+  task order, file scopes, dependencies, requirements and tests. A fallback
+  markdown document SHALL be generated when the orchestrator omits it. While
+  the plan is awaiting approval, users SHALL be able to edit the plan
+  document, request, requirements, tests and tasks, or re-prompt the
+  orchestrator with feedback to revise the plan; manual edits SHALL be
+  normalized and invalid tasks, unknown dependencies and dependency cycles
+  SHALL be rejected. Approval SHALL validate the plan, reset tasks to
+  `pending`, set the status to `running` and start execution; only then do
+  tasks run. After approval the plan SHALL record `running` then
+  `succeeded`/`failed`. The plan SHALL automatically add a
   project agent for each task role that has no matching worker yet, delegate
   tasks subject to the orchestration rules below to a project agent (matching
-  role first), and store task status, answer and errors. Project plan files SHALL be discovered from
+  role first), and store task status, answer and errors. The orchestrator prompt SHALL use a swarm strategy and SHALL tell the orchestrator to aim for a configurable range (`swarm_min_agents` to `swarm_max_agents`, default 4 to 12) of worker agents running in parallel. Project plan files SHALL be discovered from
   `PLAN.md`, `*plan*.md` (case-insensitive) and `plans/*.md` (recursively,
   skipping hidden/build directories), with checklist progress (`steps`,
   `done`, `current`) and a title; `plan_path` SHALL be path-jailed to the
@@ -315,15 +354,50 @@ rate-limit headers, and headers SHALL NOT include credentials.
   agent SHALL receive the prior attempt's context (saved conversation state for
   the FreeHive adapter, or the prior progress and tool calls for other agents),
   the last error, files already changed, and a prompt that tells it to continue
-  from where the previous attempt stopped and not redo finished work. Only after
+  from where the previous attempt stopped and not redo finished work. Every task
+  SHALL have a time limit (`project_task_timeout`, default 3600 seconds = one
+  hour). If a task does not finish within the time limit, it SHALL stop and
+  restart automatically on the next agent. The next agent SHALL receive the
+  prior agent's context (saved conversation state for the FreeHive adapter, or
+  the prior progress and tool calls for other agents), files already changed,
+  the last error, and a prompt that tells it to continue from where the previous
+  attempt stopped. Automatic time-limit restarts SHALL NOT count as provider
+  failures and SHALL continue until the task finishes or is cancelled. Only after
   3 different providers have failed SHALL the plan stop with a fatal project
   error, mark remaining pending tasks `skipped` and stop running tasks, and send
   one `project_fatal_error` notification (instead of a plan-finished notification).
   If fewer than 3 ready providers are available, failure SHALL occur after every
   available provider has been tried. Each task SHALL record `retries`, the number
-  of automatic retries used, and its current `provider`/`model` SHALL reflect the
-  provider used by the current attempt. Restarting a failed task SHALL keep its
-  saved continuation context when available. The stored plan SHALL include
+  of automatic retries used, and `restarts`, the number of automatic time-limit
+  restarts used, and its current `provider`/`model` SHALL reflect the provider
+  used by the current attempt. Restarting a failed task SHALL keep its
+  saved continuation context when available.
+  The plan and every task SHALL carry strict `requirements` (non-empty checkable
+  statements) and `tests`. A test SHALL be a shell command run in the project
+  folder (exit code 0 = pass), or a built-in `answer` check that passes only for
+  a non-empty worker result; a plan fallback test of type `tasks` passes only
+  when all tasks succeeded. Tests SHALL record `name`, `type`, `command`,
+  `timeout`, and optional 1-based `requirement`; every requirement SHALL be
+  covered by a test when requirement links are present. The orchestrator prompt
+  SHALL require plan-level and task-level requirements and tests, with at least
+  one requirement and one test for each, and SHALL tell the orchestrator that
+  every requirement needs a test. The worker prompt SHALL include the task
+  requirements and tests. Task tests SHALL run automatically after the worker
+  returns; plan tests SHALL run after all tasks succeed. The result SHALL be
+  stored in `verification` (`passed`, `requirements_met`, `tests[]`, `total`,
+  `failed`, `error`, `ran_at`). If a task's requirements or tests do not pass,
+  the task SHALL restart completely: its continuation context and saved state
+  file SHALL be cleared, its answer/error/runtime fields SHALL be cleared, its
+  attempt counter SHALL increase, and it SHALL run again with the original
+  prompt. After 3 consecutive test failures for a task (provider failures SHALL
+  NOT count as test failures and SHALL NOT trigger this restart), the task and
+  all tasks it depends on (transitive `dependsOn` prerequisites) SHALL also
+  restart completely. The task SHALL record `test_failures` (consecutive test
+  failures, reset to 0 on a pass), `test_restarts` (test-failure restarts), and
+  `restarted_dependencies` (dependency ids reset when the limit was reached). If
+  plan tests fail, all tasks SHALL restart completely and the plan SHALL run
+  again; the plan SHALL record `requirements`, `tests`, `test_failures`,
+  `test_restarts`, and `verification`. The stored plan SHALL include
   `plan_path`, `plan_file` and `max_parallel` (null when unlimited). Each task
   SHALL include its selected project agent (`agent`), agent type
   (`agent_type`), and current provider/model (`provider`, `model`, optional
@@ -362,18 +436,22 @@ rate-limit headers, and headers SHALL NOT include credentials.
   status codes (including `keystore_error` -> 503).
 -   The dashboard SHALL be a single self-contained HTML page (no external CDN)
   with tabs for Overview, Agents & runs, Projects, Sessions, Freebuff TUI,
-  Approvals, Schedules, Providers & limits, Usage & delegate, and Settings.
+  Approvals, Providers & limits, and Settings.
   Provider, model and provider-order fields SHALL be dropdown/select controls
   populated from provider and model metadata; model options SHALL follow the
   selected provider or agent and SHALL be disabled when that agent does not
   support model selection. Provider order SHALL use a multiple-choice selector.
   The Projects tab SHALL create projects (new folder or existing folder inside
   the projects root),   edit the orchestrator, start planning/delegation,
-  auto-add and manage project agents, show plan tasks and results with no task
-  limit, and open project shell terminals. The Settings tab SHALL edit the default projects root folder and
+  auto-add and manage project agents, show the plan document, an approval
+  editor for manual edits and AI revision feedback, a task dependency tree,
+  and plan tasks and results with no task limit, show each plan's and task's
+  requirements, tests and verification result, and open project shell
+  terminals. The Settings tab SHALL edit the default projects root folder and
   global settings (`projects_root`, `max_concurrent`, `run_timeout`,
   `approval_timeout`, `always_approve`, `default_provider`, `provider_order`,
-  `delegate_timeout`, `delegate_concurrency`, `provider_timeout`), save them
+  `delegate_timeout`, `delegate_concurrency`, `swarm_min_agents`,
+  `swarm_max_agents`, `project_task_timeout`, `provider_timeout`), save them
   to the config file and apply them to the running service. The Settings tab
   SHALL include an **Always approve** button that sets `always_approve`, and a
   **Restart service** button that restarts the background service. The
@@ -482,6 +560,7 @@ Service settings live in `${XDG_CONFIG_HOME:-~/.config}/freehive/config.json`
 (or `FH_CONFIG`) and MAY be overridden by `FH_*` environment variables:
 `max_concurrent`, `run_timeout`, `approval_timeout`, `always_approve`, `backend`,
 `default_provider`, `projects_root`, `delegate_timeout`, `delegate_concurrency`,
+`swarm_min_agents`, `swarm_max_agents`, `project_task_timeout`,
 `provider_timeout`, `provider_order`, `providers`, `web_host`, and `web_port`.
 The web Settings tab SHALL write the editable settings to the config file and
 apply them live; changing `backend`, `web_host` or `web_port` SHALL require a
@@ -551,7 +630,13 @@ is installed).
     progress), accept `goal`, `plan_path` or both, run independent
     read/write-scoped tasks in parallel with dependency and write-scope
     locking, reject dependency cycles, skip dependents of failed tasks, and
-    store the plan file metadata.
+    store the plan file metadata. Plans are detailed documents with an ordered
+    step list; after generation users can manually edit the plan or ask the AI
+    to revise it, and nothing runs until the user approves the plan. The
+    project view shows tasks as a dependency tree. Every plan and task has
+    strict requirements and tests; failing tests restart the task from scratch,
+    and 3 consecutive test failures restart the task and its dependencies
+    (provider failures are not counted as test failures).
 18. With tmux installed, live TUI sessions use detached tmux sessions, survive
     a graceful service stop and restart with their screen and chat, and close
     when stopped; without tmux (or with `FH_TMUX=0`) the PTY backend remains.

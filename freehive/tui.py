@@ -105,25 +105,35 @@ _KEY_ALIASES = {
     "arrowright": "right",
 }
 
+# Chats claimed by active FreebuffTuiTask runs. Several TUI tasks can run in
+# the same workspace at once, so each task must use its own chat log.
+_TASK_CHAT_CLAIMS: set[str] = set()
+_TASK_CHAT_LOCK = threading.Lock()
+
 _FREEBUFF_ENV_KEY_PREFIXES = (
     "FH_",
     "FREEHIVE_",
     "KILO_",
     "GROQ_",
-    "CEREBRAS_",
     "ZAI_",
-    "COMMAND_",
-    "COMMANDCODE_",
     "QWEN_",
-    "DASHSCOPE_",
     "OPENROUTER_",
     "STENCIL_",
-    "VENICE_",
     "GEMINI_",
     "GOOGLE_",
     "COHERE_",
     "NVIDIA_",
-    "SAMBANOVA_",
+    "CLOUDFLARE_",
+    "SEA_LION_",
+    "TYPHOON_",
+    "OPENTYPHOON_",
+    "FREEINFERENCE_",
+    "OVHCLOUD_",
+    "MIXLAYER_",
+    "POLLINATIONS_",
+    "AI_HORDE_",
+    "DATABRICKS_",
+    "NOVAI_",
     "AMP_",
     "OLLAMA_",
     "FREEBUFF_",
@@ -853,7 +863,7 @@ def read_chat_dir(chat_dir: str | Path) -> dict[str, Any]:
 
 def _strip_provider_env(env: dict[str, str]) -> None:
     for name in list(env):
-        if name.endswith("_API_KEY") and name.startswith(_FREEBUFF_ENV_KEY_PREFIXES):
+        if (name.endswith("_API_KEY") or name.endswith("_TOKEN")) and name.startswith(_FREEBUFF_ENV_KEY_PREFIXES):
             env.pop(name, None)
 
 
@@ -1787,6 +1797,7 @@ class FreebuffTuiTask:
         self.tui_id: str | None = None
         self._baseline: dict[str, int] = {}
         self._last_chat: dict[str, Any] | None = None
+        self._claimed_chats: set[str] = set()
         self._closed = False
 
     async def _emit(
@@ -1817,24 +1828,48 @@ class FreebuffTuiTask:
         return re.sub(r"\s+", " ", str(text or "")).strip()
 
     def _prompt_matches(self, text: str) -> bool:
-        sent = self._normalized_sent
         got = self._normalize_text(text)
-        if not sent or not got:
+        if not got:
             return False
-        if got == sent or sent in got or got in sent:
-            return True
-        # Stored prompts may be wrapped, clipped or summarized. Compare long
-        # prefixes so a partial copy still identifies our prompt.
-        for length in (240, 120, 48):
-            if len(sent) >= length and len(got) >= min(length, 24):
-                if got.startswith(sent[:length]) or sent.startswith(got[:length]):
+        for candidate in (self.prompt, self.sent_prompt):
+            sent = self._normalize_text(candidate)
+            if not sent:
+                continue
+            if got == sent or sent in got:
+                return True
+            # The stored prompt may be clipped. Only accept a close, long
+            # copy so shared role or project prefixes do not match another
+            # task's prompt.
+            if len(got) >= 80 and len(got) >= len(sent) * 0.6:
+                if sent.startswith(got) or sent.endswith(got):
                     return True
         return False
 
     @staticmethod
     def _is_failure_text(text: str) -> bool:
         low = text.strip().lower()
-        return low in ("[response interrupted]", "response interrupted", "[interrupted]")
+        if not low:
+            return True
+        if "[response interrupted]" in low or "[interrupted]" in low:
+            return True
+        return low in ("response interrupted", "[response interrupted]")
+
+    def _claim_chat(self, path: str | Path) -> bool:
+        key = os.path.realpath(str(path))
+        with _TASK_CHAT_LOCK:
+            if key in _TASK_CHAT_CLAIMS and key not in self._claimed_chats:
+                return False
+            _TASK_CHAT_CLAIMS.add(key)
+            self._claimed_chats.add(key)
+            return True
+
+    def _release_chats(self) -> None:
+        if not self._claimed_chats:
+            return
+        with _TASK_CHAT_LOCK:
+            for key in list(self._claimed_chats):
+                _TASK_CHAT_CLAIMS.discard(key)
+            self._claimed_chats.clear()
 
     def _completed_answer(
         self,
@@ -1859,25 +1894,24 @@ class FreebuffTuiTask:
         return None
 
     def _candidate_chats(self) -> list[tuple[dict[str, Any], int]]:
-        """Chat logs that changed since this task started, newest first."""
+        """New chat logs created after this task started, newest first.
+
+        Existing chats belong to earlier tasks or to the user's own TUI
+        session. They are never reused, so an old answer cannot match.
+        """
         candidates: list[tuple[dict[str, Any], int]] = []
         for directory in reversed(list_chat_dirs(self.cwd)):
             name = directory.name
-            baseline = int(self._baseline.get(name, 0))
             if name in self._baseline:
-                count = _chat_meta_count(directory)
-                if count is None:
-                    try:
-                        raw = json.loads((directory / "chat-messages.json").read_text(encoding="utf-8"))
-                        count = len(raw) if isinstance(raw, list) else 0
-                    except Exception:
-                        count = 0
-                if count <= baseline:
+                continue
+            key = os.path.realpath(str(directory))
+            with _TASK_CHAT_LOCK:
+                if key in _TASK_CHAT_CLAIMS and key not in self._claimed_chats:
                     continue
             data = read_chat_dir(directory)
             if not (data.get("raw") or []):
                 continue
-            candidates.append((data, baseline))
+            candidates.append((data, 0))
         return candidates
 
     def _find_progress(
@@ -1893,7 +1927,7 @@ class FreebuffTuiTask:
         """
         candidates = self._candidate_chats()
         # 1. Prompt text match. Handles long prompts stored as attachments,
-        # wrapped whitespace, and clipped copies.
+        # wrapped whitespace, and close clipped copies.
         for data, _baseline in candidates:
             raw_messages = data.get("raw") or []
             normalized = data.get("messages") or []
@@ -1902,22 +1936,34 @@ class FreebuffTuiTask:
                 if msg.get("role") != "user":
                     continue
                 if self._prompt_matches(str(msg.get("text") or "")):
+                    path = data.get("path") or ""
+                    if path and not self._claim_chat(path):
+                        break
                     return data, self._completed_answer(raw_messages, normalized, idx)
-        # 2. New user message fallback. Freebuff may change how it stores the
-        # prompt; any user turn appended after we started is ours.
-        for data, baseline in candidates:
+        # 2. No prompt text fallback. Freebuff may store an opaque user turn
+        # with no readable text; accept only that kind of new chat.
+        for data, _baseline in candidates:
             raw_messages = data.get("raw") or []
             normalized = data.get("messages") or []
             user_index: int | None = None
-            for idx in range(max(0, baseline), len(raw_messages)):
+            for idx in range(len(raw_messages)):
                 if normalized[idx].get("role") == "user":
                     user_index = idx
                     break
-            if user_index is not None:
-                return data, self._completed_answer(raw_messages, normalized, user_index)
-        # 3. Last-resort scan used only when the task is about to end.
-        if final:
-            for data, _baseline in candidates:
+            if user_index is None:
+                continue
+            if str(normalized[user_index].get("text") or "").strip():
+                continue
+            path = data.get("path") or ""
+            if path and not self._claim_chat(path):
+                continue
+            return data, self._completed_answer(raw_messages, normalized, user_index)
+        # 3. Last-resort scan used only when the task is about to end and
+        # there is exactly one unclaimed new chat log.
+        if final and len(candidates) == 1:
+            data, _baseline = candidates[0]
+            path = data.get("path") or ""
+            if not path or self._claim_chat(path):
                 raw_messages = data.get("raw") or []
                 normalized = data.get("messages") or []
                 for idx in range(len(raw_messages) - 1, -1, -1):
@@ -2169,6 +2215,7 @@ class FreebuffTuiTask:
         if self._closed:
             return
         self._closed = True
+        self._release_chats()
         session = self.session
         if session is not None:
             await asyncio.to_thread(session.close, 0.5)
