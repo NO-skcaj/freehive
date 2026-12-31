@@ -37,6 +37,7 @@ from typing import Any, Awaitable, Callable
 
 from . import tmux as tmux_backend
 from .common import data_dir, dedupe, iso_time, new_id, preview
+from .common import scrub_secret_env
 
 DEFAULT_ROWS = 36
 DEFAULT_COLS = 110
@@ -110,34 +111,6 @@ _KEY_ALIASES = {
 _TASK_CHAT_CLAIMS: set[str] = set()
 _TASK_CHAT_LOCK = threading.Lock()
 
-_FREEBUFF_ENV_KEY_PREFIXES = (
-    "FH_",
-    "FREEHIVE_",
-    "KILO_",
-    "GROQ_",
-    "ZAI_",
-    "QWEN_",
-    "OPENROUTER_",
-    "STENCIL_",
-    "GEMINI_",
-    "GOOGLE_",
-    "COHERE_",
-    "NVIDIA_",
-    "CLOUDFLARE_",
-    "SEA_LION_",
-    "TYPHOON_",
-    "OPENTYPHOON_",
-    "FREEINFERENCE_",
-    "OVHCLOUD_",
-    "MIXLAYER_",
-    "POLLINATIONS_",
-    "AI_HORDE_",
-    "DATABRICKS_",
-    "NOVAI_",
-    "AMP_",
-    "OLLAMA_",
-    "FREEBUFF_",
-)
 
 
 def key_sequence(name: str) -> str:
@@ -862,8 +835,9 @@ def read_chat_dir(chat_dir: str | Path) -> dict[str, Any]:
 
 
 def _strip_provider_env(env: dict[str, str]) -> None:
+    allowed = scrub_secret_env(env)
     for name in list(env):
-        if (name.endswith("_API_KEY") or name.endswith("_TOKEN")) and name.startswith(_FREEBUFF_ENV_KEY_PREFIXES):
+        if name not in allowed:
             env.pop(name, None)
 
 

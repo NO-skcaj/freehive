@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
+import logging
 import os
 import re
 import secrets
@@ -249,6 +250,33 @@ def update_config_file(updates: dict[str, Any]) -> Path:
         with contextlib.suppress(FileNotFoundError, OSError):
             tmp.unlink()
     return path
+
+
+def get_logger(name: str) -> logging.Logger:
+    return logging.getLogger(name)
+
+
+def scrub_secret_env(
+    env: dict[str, str] | None = None,
+    registry: Any = None,
+) -> dict[str, str]:
+    """Return a copy of the environment without API keys or tokens.
+
+    Removes every variable whose name ends in ``_API_KEY`` or ``_TOKEN`` and
+    every provider credential env name from the registry.
+    """
+    out = dict(os.environ if env is None else env)
+    names: set[str] = set()
+    if registry is not None:
+        with contextlib.suppress(Exception):
+            for pid in registry.ordered_ids():
+                info = registry.get(pid) or {}
+                names.update(str(item) for item in (info.get("api_key_env") or []) if item)
+    for key in list(out):
+        upper = key.upper()
+        if key in names or upper.endswith("_API_KEY") or upper.endswith("_TOKEN"):
+            out.pop(key, None)
+    return out
 
 
 def _as_int(value: Any, fallback: int, minimum: int = 1) -> int:

@@ -228,13 +228,10 @@ def provider_key_env(registry: Any) -> dict[str, str]:
 
 def agent_env(agent: str, registry: Any) -> tuple[dict[str, str], list[str]]:
     """Build a child environment for an external agent and return secret values to redact."""
-    env = os.environ.copy()
+    env = scrub_secret_env(os.environ)
     for name in list(env):
         if name.startswith(("FH_", "FREEHIVE_")):
             env.pop(name, None)
-    known = _provider_env_names(registry)
-    for name in known:
-        env.pop(name, None)
     secrets: list[str] = []
     name_agent = str(agent or "").strip().lower()
     if name_agent == "amp":

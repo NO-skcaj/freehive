@@ -258,9 +258,24 @@ class WebServer:
 # ---------------------------------------------------------------------------
 
 
+def health_payload() -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "ok": True,
+        "name": "freehive-web",
+        "version": VERSION,
+        "service": "ok",
+    }
+    try:
+        rpc("service.status", {}, timeout=1.0)
+    except Exception:
+        payload["ok"] = False
+        payload["service"] = "unavailable"
+    return payload
+
+
 def handle_get(app: WebServer, segs: list[str], query: dict[str, list[str]]) -> Any:
     if segs == ["api", "health"]:
-        return {"ok": True, "name": "freehive-web", "version": VERSION}
+        return health_payload()
     if segs == ["api", "service"]:
         return rpc("service.status", {})
     if segs == ["api", "overview"]:
@@ -736,6 +751,9 @@ def make_handler(app: WebServer) -> type[BaseHTTPRequestHandler]:
                 raise ApiError(401, "missing or invalid token (open the URL printed by 'fh web')", kind="unauthorized")
             if method == "GET":
                 result = handle_get(app, segs, query)
+                if segs == ["api", "health"]:
+                    self._send_json(200 if isinstance(result, dict) and result.get("ok") else 503, result)
+                    return
             elif method == "POST":
                 assert body is not None
                 result = handle_post(app, segs, body)

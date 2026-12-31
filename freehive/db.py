@@ -690,6 +690,36 @@ class Database:
         cur = self._execute("DELETE FROM projects WHERE name = ?", (name,))
         return cur.rowcount > 0
 
+    def recover_stale_plans(self, now: float, error: str) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
+        """Find plans interrupted by a restart.
+
+        Running plans with tasks can resume. Planning plans and empty running
+        plans are marked failed.
+        """
+        resumable: list[tuple[str, dict[str, Any]]] = []
+        failed: list[str] = []
+        for row in self.list_projects():
+            plan: Any = None
+            if row.get("plan"):
+                try:
+                    plan = json.loads(row["plan"])
+                except Exception:
+                    plan = None
+            if not isinstance(plan, dict):
+                continue
+            status = plan.get("status")
+            if status == "running" and plan.get("tasks"):
+                resumable.append((row["name"], plan))
+                continue
+            if status in ("running", "planning"):
+                plan["status"] = "failed"
+                plan["error"] = error if status == "running" else "Service stopped while the plan was being planned."
+                plan["finished_at"] = iso_time(now)
+                plan["updated_at"] = iso_time(now)
+                self.set_project_plan(row["name"], plan, now)
+                failed.append(row["name"])
+        return resumable, failed
+
     def fail_running_plans(self, now: float, error: str) -> list[str]:
         failed: list[str] = []
         for row in self.list_projects():

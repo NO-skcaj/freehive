@@ -82,14 +82,26 @@ class WebServerTests(unittest.TestCase):
         self.fixture = _ServerFixture()
         self.addCleanup(self.fixture.close)
 
-    def test_health_needs_no_token(self) -> None:
-        conn = http.client.HTTPConnection("127.0.0.1", self.fixture.server.port, timeout=5)
-        conn.request("GET", "/api/health")
-        response = conn.getresponse()
-        body = json.loads(response.read().decode("utf-8"))
+    def test_health_needs_no_token_and_reports_dead_service(self) -> None:
+        with patch.object(web, "rpc", side_effect=RuntimeError("service down")):
+            conn = http.client.HTTPConnection("127.0.0.1", self.fixture.server.port, timeout=5)
+            conn.request("GET", "/api/health")
+            response = conn.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            conn.close()
+        self.assertEqual(response.status, 503)
+        self.assertEqual(body["ok"], False)
+        self.assertEqual(body["service"], "unavailable")
+
+    def test_health_ok_when_service_answers(self) -> None:
+        with patch.object(web, "rpc", return_value={"running": True}):
+            conn = http.client.HTTPConnection("127.0.0.1", self.fixture.server.port, timeout=5)
+            conn.request("GET", "/api/health")
+            response = conn.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            conn.close()
         self.assertEqual(response.status, 200)
         self.assertEqual(body["ok"], True)
-        conn.close()
 
     def test_missing_token_is_unauthorized(self) -> None:
         conn = http.client.HTTPConnection("127.0.0.1", self.fixture.server.port, timeout=5)

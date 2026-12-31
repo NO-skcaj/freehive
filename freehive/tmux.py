@@ -17,36 +17,10 @@ import shutil
 import subprocess
 import time
 
+from .common import scrub_secret_env
+
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_ENV_KEY_PREFIXES = (
-    "FH_",
-    "FREEHIVE_",
-    "KILO_",
-    "GROQ_",
-    "ZAI_",
-    "QWEN_",
-    "OPENROUTER_",
-    "STENCIL_",
-    "GEMINI_",
-    "GOOGLE_",
-    "COHERE_",
-    "NVIDIA_",
-    "CLOUDFLARE_",
-    "SEA_LION_",
-    "TYPHOON_",
-    "OPENTYPHOON_",
-    "FREEINFERENCE_",
-    "OVHCLOUD_",
-    "MIXLAYER_",
-    "POLLINATIONS_",
-    "AI_HORDE_",
-    "DATABRICKS_",
-    "NOVAI_",
-    "AMP_",
-    "OLLAMA_",
-    "FREEBUFF_",
-)
 
 _KEY_NAMES = {
     "enter": "Enter",
@@ -79,14 +53,11 @@ class TmuxError(RuntimeError):
 
 
 def _clean_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env.pop("TMUX", None)
-    env.pop("TMUX_PANE", None)
     # The tmux server inherits the environment of the client that starts it.
     # Never let provider/agent API keys reach that server or its panes.
-    for name in list(env):
-        if (name.endswith("_API_KEY") or name.endswith("_TOKEN")) and name.startswith(_ENV_KEY_PREFIXES):
-            env.pop(name, None)
+    env = scrub_secret_env()
+    env.pop("TMUX", None)
+    env.pop("TMUX_PANE", None)
     return env
 
 

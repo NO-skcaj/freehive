@@ -496,9 +496,21 @@ class Service:
                     model=run.get("resolved_model") or run.get("model"),
                     ts=now,
                 )
-        stale_plans = self.db.fail_running_plans(
+        resumable_plans, stale_plans = self.db.recover_stale_plans(
             time.time(), "Service stopped while the plan was running."
         )
+        for name, plan in resumable_plans:
+            project = self.db.get_project(name)
+            if not project:
+                continue
+            for item in plan.get("tasks") or []:
+                if isinstance(item, dict) and item.get("status") in ("running", "restarting"):
+                    item["status"] = "pending"
+            self.db.set_project_plan(name, plan, time.time())
+            self.plan_states[name] = plan
+            goal = str(plan.get("goal") or plan.get("request") or "")
+            self._launch_plan_task(name, self._resume_project_plan(name, plan, goal, time.time()))
+            self.log.info("resuming project plan %s after restart", name)
         if stale_plans:
             self.log.info("marked %d project plan(s) as failed after restart", len(stale_plans))
             for name in stale_plans:
@@ -9428,19 +9440,27 @@ class Service:
 
 
 def setup_logging() -> logging.Logger:
+    from logging.handlers import RotatingFileHandler
+
     logger = logging.getLogger("freehive.service")
-    logger.setLevel(logging.INFO)
+    level_name = os.environ.get("FH_LOG_LEVEL", "INFO").strip().upper()
+    level = getattr(logging, level_name, logging.INFO)
+    if not isinstance(level, int):
+        level = logging.INFO
+    logger.setLevel(level)
     logger.handlers.clear()
     logger.propagate = False
     try:
         data_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
         with suppress(OSError):
             os.chmod(data_dir(), 0o700)
-        fd = os.open(str(log_path()), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        handler = RotatingFileHandler(
+            str(log_path()), maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
+        )
         with suppress(OSError):
             os.chmod(log_path(), 0o600)
-        handler = logging.StreamHandler(os.fdopen(fd, "a", buffering=1, encoding="utf-8"))
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        handler.setLevel(level)
         logger.addHandler(handler)
     except OSError:
         logger.addHandler(logging.StreamHandler(sys.stderr))

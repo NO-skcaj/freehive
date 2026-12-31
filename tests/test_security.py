@@ -9,10 +9,46 @@ import unittest
 from pathlib import Path
 
 from freehive import plandoc, verify
+from freehive.common import scrub_secret_env
 from freehive.common import data_dir
 from freehive.db import Database
+import json
 from freehive.metrics import MetricsStore
 from freehive.reviews import choose_reviewer_target, is_independent
+
+
+class ScrubEnvTests(unittest.TestCase):
+    def test_removes_api_keys_and_tokens(self) -> None:
+        env = {
+            "PATH": "/bin",
+            "OPENROUTER_API_KEY": "sk-x",
+            "AMP_TOKEN": "tok",
+            "FH_CONFIG": "/tmp/c.json",
+            "AUTHOR": "me",
+        }
+        cleaned = scrub_secret_env(env)
+        self.assertEqual(
+            cleaned,
+            {"PATH": "/bin", "FH_CONFIG": "/tmp/c.json", "AUTHOR": "me"},
+        )
+
+
+class PlanRecoveryTests(unittest.TestCase):
+    def test_startup_recovery_resumes_running_and_fails_planning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(str(Path(tmp) / "freehive.db"))
+            try:
+                db.create_project("run", str(Path(tmp)), "", "auto", None, 1.0)
+                db.create_project("plan", str(Path(tmp)), "", "auto", None, 1.0)
+                db.set_project_plan("run", {"status": "running", "tasks": [{"id": "task_1", "status": "running"}]}, 1.0)
+                db.set_project_plan("plan", {"status": "planning"}, 1.0)
+                resumable, failed = db.recover_stale_plans(2.0, "stopped")
+                self.assertEqual([name for name, _plan in resumable], ["run"])
+                self.assertEqual(failed, ["plan"])
+                saved = db.get_project("plan")
+                self.assertIn("failed", json.dumps(saved))
+            finally:
+                db.close()
 
 
 class VerifySandboxTests(unittest.TestCase):

@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
 from .common import MAX_LINE, adapter_dir, redact
+from .common import scrub_secret_env
 from .tui import DEFAULT_COLS, DEFAULT_ROWS, FreebuffTuiTask, freebuff_turns_from_state
 
 
@@ -91,43 +92,8 @@ class NodeBridge:
 
     @staticmethod
     def _child_env() -> dict[str, str]:
-        env = dict(os.environ)
         # Credentials travel only in the start message, never in the environment.
-        for name in list(env):
-            if (name.endswith("_API_KEY") or name.endswith("_TOKEN")) and (
-                name.startswith(
-                    (
-                        "FH_",
-                        "FREEHIVE_",
-                        "KILO_",
-                        "GROQ_",
-                        "ZAI_",
-                        "QWEN_",
-                        "OPENROUTER_",
-                        "STENCIL_",
-                        "GEMINI_",
-                        "GOOGLE_",
-                        "COHERE_",
-                        "NVIDIA_",
-                        "CLOUDFLARE_",
-                        "SEA_LION_",
-                        "TYPHOON_",
-                        "OPENTYPHOON_",
-                        "FREEINFERENCE_",
-                        "OVHCLOUD_",
-                        "MIXLAYER_",
-                        "POLLINATIONS_",
-                        "AI_HORDE_",
-                        "DATABRICKS_",
-                        "NOVAI_",
-                        "AMP_",
-                        "OLLAMA_",
-                        "FREEBUFF_",
-                    )
-                )
-            ):
-                env.pop(name, None)
-        return env
+        return scrub_secret_env()
 
     async def start(self) -> None:
         bridge_path = self.adapter_dir / self.script
