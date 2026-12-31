@@ -211,7 +211,10 @@ def adapter_dir() -> Path:
     override = os.environ.get("FH_ADAPTER_DIR")
     if override:
         return Path(override).expanduser().resolve()
-    return package_root() / "adapter"
+    source_dir = package_root() / "adapter"
+    if (source_dir / "agent.mjs").is_file():
+        return source_dir
+    return Path(__file__).resolve().parent / "adapter"
 
 
 # ---------------------------------------------------------------------------
