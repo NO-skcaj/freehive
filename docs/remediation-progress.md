@@ -79,16 +79,25 @@ Branch: `remediation` (from `f2e65f5` + `wip: pre-remediation snapshot`).
   poll interval 0.05 s, faster cleanup (direct SIGTERM in test teardown).
 - Hive3D: per-worker GPU resource disposal on removal; API fetch 10 s timeout.
 
-## Still open (not done in this pass)
-- PLAN v2 Phase 1 remaining: legacy plan code deletion (1.3), lifecycle
-  hardening (1.4), approval/always_approve removal (1.5), web XSS/auth rewrite
-  (1.6), keystore atomicity (1.7), shared auth status/guide provider list (1.9),
-  adapter packaging (1.10), CI lint/type gates (1.11).
-- Phase 1.4 lint gates (ruff/mypy) not installed locally; CI gates not added yet.
-- Phase 2B: externalize `webui.py` HTML into static assets, delegated events,
-  strict CSP, cookie session auth, remove `?token=`.
-- Phase 2C remaining: `TuiSession.close` single-owner state machine, tmux orphan
-  sweep, bounded output buffers, `send` liveness.
+### PLAN v2 Phase 1 — remaining tasks
+- 1.3/1.4/1.5/1.7/1.8/1.9/1.10/1.11: dead code removed, lifecycle hardening
+  (TUI close state machine, tmux orphan sweep, delegate task cancellation),
+  approval gate for shell tests with UI command list, atomic keystore,
+  provider redirect/HTTPS rules, adapter env allowlist and target headers,
+  data-correctness fixes for reviews/plans/tests, CLI validation/JSON errors,
+  bundled adapter packaging, and CI lint/type gates.
+- 1.6: web dashboard assets moved to `freehive/static/`, inline handlers and
+  styles removed, strict CSP, cookie-only browser session auth (query token
+  rejected), failed-auth throttling, non-loopback opt-in, ETag caching and
+  parallel overview loading. Full e2e suite passes 45/45 twice in under 60 s.
+
+## Phase 1 gate
+- Unit suite: 144+ tests pass. Ruff and mypy pass. E2E: 45/45 in ~58 s
+  (repeat run ~59 s). CI workflow exists; GitHub run is pending.
+- Ready for Phase 2.
+
+## Still open / later phases
+- Phase 2C remaining: bounded output buffers, `send` liveness.
 - Phase 3: transactions/writer lock, versioned migrations, constraints, plan
   storage split, metrics wiring/retention, validation centralization.
 - Phase 4: split `service.py`.

@@ -252,6 +252,7 @@ class AdapterFileSystemTests(unittest.TestCase):
             "Created adapter-sanity.txt.",
         ]
         requests: list[dict] = []
+        headers_seen: list[dict[str, str]] = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -261,6 +262,7 @@ class AdapterFileSystemTests(unittest.TestCase):
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 requests.append(body)
+                headers_seen.append({key.lower(): value for key, value in self.headers.items()})
                 content = responses[min(len(requests) - 1, len(responses) - 1)]
                 payload = json.dumps(
                     {
@@ -292,7 +294,10 @@ class AdapterFileSystemTests(unittest.TestCase):
                             "provider": "mock",
                             "baseUrl": f"http://127.0.0.1:{server.server_address[1]}",
                             "model": "mock/model",
-                            "chatPath": "/chat/completions",
+                            "chat_path": "/chat/completions",
+                            "session_header": "X-Session-Id",
+                            "extra_headers": {"X-Custom": "yes", "Authorization": "Bearer evil"},
+                            "flavor": "openai",
                             "roles": ["general"],
                         }
                     ],
@@ -338,6 +343,11 @@ class AdapterFileSystemTests(unittest.TestCase):
                 self.assertEqual(target.read_text(encoding="utf-8"), "adapter ok")
                 self.assertGreaterEqual(len(requests), 2)
                 self.assertIn("TOOL RESULT", json.dumps(requests[-1]))
+                for seen in headers_seen:
+                    self.assertIn("x-session-id", seen)
+                    self.assertTrue(seen["x-session-id"])
+                    self.assertEqual(seen.get("x-custom"), "yes")
+                    self.assertNotEqual(seen.get("authorization"), "Bearer evil")
         finally:
             server.shutdown()
             server.server_close()
