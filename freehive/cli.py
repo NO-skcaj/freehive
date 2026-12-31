@@ -1646,11 +1646,12 @@ async def cmd_web(args: argparse.Namespace, json_mode: bool) -> int:
     host = str(web.get("host") or "127.0.0.1")
     port = int(web.get("port") or 0)
     token = load_or_create_token(None)
-    url = build_web_url(host, port, token)
+    url = build_web_url(host, port)
     if json_mode:
         emit_json({"url": url, "host": host, "port": port, "running": True})
     else:
         human(f"FreeHive web dashboard: {url}")
+        human(f"Access token: {token}")
     return EXIT_OK
 
 

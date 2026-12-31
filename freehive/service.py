@@ -467,7 +467,7 @@ class Service:
             server = WebServer(
                 host=host, port=port, restart_handler=self._request_service_restart
             )
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             error = f"could not start the web server on {host}:{port}: {exc}"
             self.log.error(error)
             self.web_info = {"running": False, "host": host, "port": port, "error": error}
@@ -477,7 +477,7 @@ class Service:
             "running": True,
             "host": server.host,
             "port": server.port,
-            "url": build_web_url(server.host, server.port, None),
+            "url": build_web_url(server.host, server.port),
         }
         thread = threading.Thread(target=server.serve_forever, name="freehive-web", daemon=True)
         thread.start()

@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import unittest
 
+from pathlib import Path
+
 from freehive.webui import INDEX_HTML
+
+APP_JS = (Path(__file__).resolve().parent.parent / "freehive" / "static" / "app.js").read_text(encoding="utf-8")
+INDEX_HTML = INDEX_HTML + "\n" + APP_JS
 
 
 class FeedbackControlTests(unittest.TestCase):
@@ -17,6 +22,8 @@ class FeedbackControlTests(unittest.TestCase):
         self.assertIn("feedback: feedback.trim()", INDEX_HTML)
         self.assertIn("/tasks/restart", INDEX_HTML)
         self.assertIn("esc(", INDEX_HTML)
+        self.assertIn("shellTestCommands", INDEX_HTML)
+        self.assertIn("plan-shell-tests", INDEX_HTML)
 
 
 class ExistingControlsTests(unittest.TestCase):

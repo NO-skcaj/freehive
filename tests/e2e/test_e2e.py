@@ -1756,13 +1756,19 @@ class E2ETests(unittest.TestCase):
         with urllib.request.urlopen(base + "/", timeout=10) as response:
             html = response.read().decode("utf-8")
             self.assertEqual(response.status, 200)
+            csp = response.headers.get("Content-Security-Policy") or ""
+        with urllib.request.urlopen(base + "/static/app.js", timeout=10) as response:
+            app_js = response.read().decode("utf-8")
         self.assertIn("FreeHive", html)
         self.assertIn("Freebuff TUI", html)
-        self.assertIn("New run", html)
         self.assertIn("notif-panel", html)
-        self.assertIn("requestBrowserNotificationPermission", html)
-        self.assertIn("/api/notifications", html)
+        self.assertIn("/static/app.js", html)
+        self.assertIn("New run", app_js)
+        self.assertIn("requestBrowserNotificationPermission", app_js)
+        self.assertIn("/api/notifications", app_js)
         self.assertNotIn(token, html)
+        self.assertNotIn(token, app_js)
+        self.assertNotIn("unsafe-inline", csp)
         code, health = http_json("GET", base + "/api/health")
         self.assertEqual(code, 200, health)
         self.assertTrue(health["ok"])
@@ -1776,13 +1782,29 @@ class E2ETests(unittest.TestCase):
         code, data = http_json("POST", base + "/api/instances", body={"name": "x", "dir": str(self.env.workspace)})
         self.assertEqual(code, 401, data)
 
-        # Query, header and Bearer token forms all work.
-        code, overview = http_json("GET", base + "/api/overview?token=" + token)
+        # Query tokens are rejected; header, Bearer and cookie session auth work.
+        code, denied_query = http_json("GET", base + "/api/overview?token=" + token)
+        self.assertEqual(code, 401, denied_query)
+        code, overview = http_json("GET", base + "/api/overview", token=token)
         self.assertEqual(code, 200, overview)
         self.assertTrue(overview["service"]["running"])
         self.assertEqual([i["name"] for i in overview["instances"]], ["webrun"])
         for key in ("runs", "providers", "usage", "tui", "agents", "pending_approvals", "schedules"):
             self.assertIn(key, overview)
+        login_req = urllib.request.Request(
+            base + "/api/session",
+            data=json.dumps({"token": token}).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(login_req, timeout=10) as login_resp:
+            self.assertEqual(login_resp.status, 200)
+            set_cookie = login_resp.headers.get("Set-Cookie") or ""
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("SameSite=Lax", set_cookie)
+        session_pair = set_cookie.split(";", 1)[0]
+        code, overview_cookie = http_json("GET", base + "/api/overview", headers={"Cookie": session_pair})
+        self.assertEqual(code, 200, overview_cookie)
         code, overview2 = http_json("GET", base + "/api/overview", headers={"Authorization": f"Bearer {token}"})
         self.assertEqual(code, 200, overview2)
         code, svc = http_json("GET", base + "/api/service", token=token)
@@ -1847,7 +1869,7 @@ class E2ETests(unittest.TestCase):
         self.assertEqual(code, 200, sent)
         run_id2 = sent["run_id"]
         poll(lambda: _run_finished(base, token, run_id2), timeout=12.0)
-        code, res2 = http_json("GET", base + f"/api/runs/{run_id2}?token={token}")
+        code, res2 = http_json("GET", base + f"/api/runs/{run_id2}", token=token)
         self.assertEqual(code, 200, res2)
         self.assertEqual(res2["result"]["answer"], "Fake response #2: second from web")
         code, missing_run = http_json("GET", base + "/api/runs/run_missing", token=token)
@@ -2122,15 +2144,17 @@ class E2ETests(unittest.TestCase):
 
         with urllib.request.urlopen(base + "/", timeout=10) as response:
             html = response.read().decode("utf-8")
+        with urllib.request.urlopen(base + "/static/app.js", timeout=10) as response:
+            app_js = response.read().decode("utf-8")
         self.assertIn('data-tab="projects"', html)
         self.assertIn('data-tab="settings"', html)
-        self.assertIn("renderProjectDetail", html)
-        self.assertIn("renderSettings", html)
-        self.assertIn("/api/projects", html)
-        self.assertIn("/api/settings", html)
         self.assertIn("notif-panel", html)
-        self.assertIn("requestBrowserNotificationPermission", html)
-        self.assertIn("/api/notifications", html)
+        self.assertIn("renderProjectDetail", app_js)
+        self.assertIn("renderSettings", app_js)
+        self.assertIn("/api/projects", app_js)
+        self.assertIn("/api/settings", app_js)
+        self.assertIn("requestBrowserNotificationPermission", app_js)
+        self.assertIn("/api/notifications", app_js)
 
         # Project list shows the default orchestrator, projects root and folders.
         docs_dir = os.path.realpath(str(self.env.home / "Documents"))
@@ -2903,13 +2927,16 @@ class E2ETests(unittest.TestCase):
         poll(lambda: _health_ok(base), timeout=8.0)
         with urllib.request.urlopen(base + "/", timeout=10) as response:
             html = response.read().decode("utf-8")
-        self.assertIn("API keys", html)
-        self.assertIn("Agent credentials", html)
-        self.assertIn("openKeyModal", html)
-        self.assertIn("key-name-input", html)
-        self.assertIn("key-account-names", html)
-        self.assertIn("removeProviderKey", html)
+        with urllib.request.urlopen(base + "/static/app.js", timeout=10) as response:
+            app_js = response.read().decode("utf-8")
+        self.assertIn("API keys", app_js)
+        self.assertIn("Agent credentials", app_js)
+        self.assertIn("openKeyModal", app_js)
+        self.assertIn("key-name-input", app_js)
+        self.assertIn("key-account-names", app_js)
+        self.assertIn("removeProviderKey", app_js)
         self.assertNotIn(token, html)
+        self.assertNotIn(token, app_js)
         code, denied = http_json("GET", base + "/api/auth")
         self.assertEqual(code, 401, denied)
         code, denied2 = http_json("POST", base + "/api/auth/set", body={"provider": "stencil", "key": "x"})
@@ -3479,8 +3506,10 @@ class E2ETests(unittest.TestCase):
 
         with urllib.request.urlopen(base + "/", timeout=10) as response:
             html = response.read().decode("utf-8")
-        self.assertIn("pj-plan-file", html)
-        self.assertIn("/plans", html)
+        with urllib.request.urlopen(base + "/static/app.js", timeout=10) as response:
+            app_js = response.read().decode("utf-8")
+        self.assertIn("pj-plan-file", app_js)
+        self.assertIn("/plans", app_js)
 
         code, created = http_json(
             "POST", base + "/api/projects", token=token, body={"name": "plan-files-demo"}
@@ -3673,10 +3702,12 @@ class E2ETests(unittest.TestCase):
 
         with urllib.request.urlopen(base + "/", timeout=10) as response:
             html = response.read().decode("utf-8")
-        self.assertIn("restartProjectTask", html)
-        self.assertIn("/tasks/restart", html)
-        self.assertIn("/tasks/cancel", html)
-        self.assertIn("/plan/cancel", html)
+        with urllib.request.urlopen(base + "/static/app.js", timeout=10) as response:
+            app_js = response.read().decode("utf-8")
+        self.assertIn("restartProjectTask", app_js)
+        self.assertIn("/tasks/restart", app_js)
+        self.assertIn("/tasks/cancel", app_js)
+        self.assertIn("/plan/cancel", app_js)
 
         code, created = http_json(
             "POST",
@@ -4029,9 +4060,11 @@ class E2ETests(unittest.TestCase):
         poll(lambda: _health_ok(base), timeout=8.0)
         code, html = http_json("GET", base + "/", token=token)
         self.assertEqual(code, 200)
-        self.assertNotIn("st-always-approve", html)
-        self.assertNotIn("ap-always-approve", html)
-        self.assertIn("Approve all for this run", html)
+        code, app_js = http_json("GET", base + "/static/app.js", token=token)
+        self.assertEqual(code, 200)
+        self.assertNotIn("st-always-approve", html + app_js)
+        self.assertNotIn("ap-always-approve", html + app_js)
+        self.assertIn("Approve all for this run", app_js)
         self.make_instance()
 
         code, settings_data = http_json("GET", base + "/api/settings", token=token)
@@ -4076,7 +4109,7 @@ class E2ETests(unittest.TestCase):
         self.assertTrue(web_info["running"])
         base = self.env.web_base
         token = self.env.web_token
-        self.assertEqual(web_info["url"], f"{base}/?token={token}")
+        self.assertEqual(web_info["url"], f"{base}/")
         self.assertEqual(web_info["port"], self.env.web_port)
         poll(lambda: _health_ok(base), timeout=8.0)
 
@@ -4102,9 +4135,11 @@ class E2ETests(unittest.TestCase):
         # Web dashboard has the button and the API restarts the service.
         code, html = http_json("GET", base + "/", token=token)
         self.assertEqual(code, 200)
-        self.assertIn("st-restart-service", html)
-        self.assertIn("Restart service", html)
-        self.assertIn("restartService", html)
+        code, app_js = http_json("GET", base + "/static/app.js", token=token)
+        self.assertEqual(code, 200)
+        self.assertIn("st-restart-service", app_js)
+        self.assertIn("Restart service", app_js)
+        self.assertIn("restartService", app_js)
 
         code, before = http_json("GET", base + "/api/service", token=token)
         self.assertEqual(code, 200, before)
@@ -4144,6 +4179,8 @@ class E2ETests(unittest.TestCase):
         poll(lambda: _health_ok(base), timeout=8.0)
         code, html = http_json("GET", base + "/", token=token)
         self.assertEqual(code, 200)
+        code, app_js = http_json("GET", base + "/static/app.js", token=token)
+        self.assertEqual(code, 200)
         select_ids = (
             "ov-run-provider", "ov-run-model", "pj-new-model", "pj-orch-model",
             "pj-agent-provider", "pj-agent-model", "ag-provider", "ag-model",
@@ -4151,14 +4188,14 @@ class E2ETests(unittest.TestCase):
             "st-default-provider", "st-provider-order",
         )
         for select_id in select_ids:
-            self.assertIn(f'<select id="{select_id}"', html)
-            self.assertNotIn(f'<input id="{select_id}"', html)
-        self.assertIn("loadAiOptions", html)
-        self.assertIn("fillModelSelect", html)
-        self.assertIn("moveProviderOrder", html)
-        self.assertIn('<select id="prov-test-mode"', html)
-        self.assertIn('value="full"', html)
-        self.assertIn("const body = { mode };", html)
+            self.assertIn(f'<select id="{select_id}"', app_js)
+            self.assertNotIn(f'<input id="{select_id}"', app_js)
+        self.assertIn("loadAiOptions", app_js)
+        self.assertIn("fillModelSelect", app_js)
+        self.assertIn("moveProviderOrder", app_js)
+        self.assertIn('<select id="prov-test-mode"', app_js)
+        self.assertIn('value="full"', app_js)
+        self.assertIn("const body = { mode };", app_js)
 
         # The dropdowns get their options from the provider and model APIs.
         code, providers = http_json("GET", base + "/api/providers", token=token)
@@ -4224,7 +4261,9 @@ class E2ETests(unittest.TestCase):
 
         code, html = http_json("GET", base + "/", token=token)
         self.assertEqual(code, 200)
-        self.assertIn("3 different providers", html)
+        code, app_js = http_json("GET", base + "/static/app.js", token=token)
+        self.assertEqual(code, 200)
+        self.assertIn("3 different providers", app_js)
 
         code, created = http_json(
             "POST",
@@ -4498,10 +4537,12 @@ class E2ETests(unittest.TestCase):
 
         code, html = http_json("GET", base + "/", token=token)
         self.assertEqual(code, 200)
-        self.assertIn("Approve all for this run", html)
-        self.assertIn("decideApproval", html)
-        self.assertNotIn("ap-always-approve", html)
-        self.assertNotIn("st-always-approve", html)
+        code, app_js = http_json("GET", base + "/static/app.js", token=token)
+        self.assertEqual(code, 200)
+        self.assertIn("Approve all for this run", app_js)
+        self.assertIn("decideApproval", app_js)
+        self.assertNotIn("ap-always-approve", html + app_js)
+        self.assertNotIn("st-always-approve", html + app_js)
         self.make_instance()
 
         code, approvals = http_json("GET", base + "/api/approvals", token=token)
@@ -4540,7 +4581,7 @@ class E2ETests(unittest.TestCase):
             # (and stale HOME/config dirs). New FreeHive panes must not inherit it.
             pre_env = self.env.env({"GROQ_API_KEY": "preexisting-tmux-secret"})
             subprocess.run(
-                [tmux_exe, "new-session", "-d", "-s", "fh_preexisting", "sleep 60"],
+                [tmux_exe, "new-session", "-d", "-s", "preexisting", "sleep 60"],
                 env=pre_env,
                 capture_output=True,
                 text=True,
