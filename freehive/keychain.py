@@ -11,12 +11,19 @@ tool is required.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
 
 from .common import PROVIDER_ID_RE, data_dir
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 DEFAULT_ACCOUNT = "default"
 ACCOUNT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
@@ -65,32 +72,66 @@ def stored_source() -> str:
 
 def _read_store(path: Path) -> dict[str, str]:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {}
+    except OSError as exc:
+        raise KeychainError(f"could not read the local keystore: {exc}") from exc
+    try:
+        raw = json.loads(text)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise KeychainError(f"local keystore is not valid JSON: {path}") from exc
     if not isinstance(raw, dict):
-        return {}
+        raise KeychainError(f"local keystore must be a JSON object: {path}")
     return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v}
+
+
+@contextlib.contextmanager
+def _store_lock(path: Path):
+    if fcntl is None:
+        yield
+        return
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def _write_store(path: Path, data: dict[str, str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     chmod = getattr(os, "chmod", None)
     if chmod is not None:
-        try:
+        with contextlib.suppress(OSError):
             chmod(path.parent, 0o700)
-        except OSError:
-            pass
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
-        os.write(fd, (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8"))
-    finally:
-        os.close(fd)
-    if chmod is not None:
-        try:
-            chmod(path, 0o600)
-        except OSError:
-            pass
+        if chmod is not None:
+            with contextlib.suppress(OSError):
+                chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+        if chmod is not None:
+            with contextlib.suppress(OSError):
+                chmod(path, 0o600)
+        with contextlib.suppress(OSError):
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def set_key(provider_id: str, key: str, name: str | None = None) -> None:
@@ -100,9 +141,10 @@ def set_key(provider_id: str, key: str, name: str | None = None) -> None:
         raise KeychainError("API key is empty")
     path = store_path()
     try:
-        data = _read_store(path)
-        data[_storage_id(provider, account)] = key
-        _write_store(path, data)
+        with _store_lock(path):
+            data = _read_store(path)
+            data[_storage_id(provider, account)] = key
+            _write_store(path, data)
     except OSError as exc:
         raise KeychainError(f"could not store the key in the local keystore: {exc}") from exc
 
@@ -142,26 +184,27 @@ def delete_key(provider_id: str, name: str | None = None) -> bool:
     """Delete one named key, or all keys for the provider when name is None."""
     provider = _check_provider(provider_id)
     path = store_path()
-    data = _read_store(path)
     removed = False
-    if name is not None:
-        account = check_account_name(name)
-        storage = _storage_id(provider, account)
-        if storage not in data:
-            return False
-        data.pop(storage, None)
-        removed = True
-    else:
-        prefix = provider + "@"
-        for storage in list(data):
-            if storage == provider or storage.startswith(prefix):
-                data.pop(storage, None)
-                removed = True
-    if removed:
-        try:
-            _write_store(path, data)
-        except OSError:
-            return False
+    with _store_lock(path):
+        data = _read_store(path)
+        if name is not None:
+            account = check_account_name(name)
+            storage = _storage_id(provider, account)
+            if storage not in data:
+                return False
+            data.pop(storage, None)
+            removed = True
+        else:
+            prefix = provider + "@"
+            for storage in list(data):
+                if storage == provider or storage.startswith(prefix):
+                    data.pop(storage, None)
+                    removed = True
+        if removed:
+            try:
+                _write_store(path, data)
+            except OSError:
+                return False
     return removed
 
 

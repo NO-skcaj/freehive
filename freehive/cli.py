@@ -1913,7 +1913,10 @@ def cmd_auth_remove(args: argparse.Namespace, json_mode: bool) -> int:
             account = keychain.check_account_name(raw_name)
         except keychain.KeychainError as exc:
             raise UsageError(str(exc)) from exc
-    removed = keychain.delete_key(provider_id, account)
+    try:
+        removed = keychain.delete_key(provider_id, account)
+    except keychain.KeychainError as exc:
+        raise RpcError(str(exc), EXIT_ERROR, "keystore_error") from exc
     out = {"provider": provider_id, "removed": removed}
     if name_given:
         out["name"] = account

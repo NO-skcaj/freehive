@@ -855,11 +855,13 @@ class Service:
         if kind == "rate_limit":
             if retry_after is not None:
                 return max(1.0, float(retry_after))
-            return min(300.0, 20.0 * (2 ** (min(failures, 4) - 1)))
+            base = min(300.0, 20.0 * (2 ** (min(failures, 4) - 1)))
+            return base * random.uniform(0.8, 1.2)
         if kind in ("auth", "quota"):
-            return 300.0
+            return 300.0 * random.uniform(0.9, 1.1)
         if kind in ("network", "timeout", "server"):
-            return min(120.0, 15.0 * (2 ** (min(failures, 4) - 1)))
+            base = min(120.0, 15.0 * (2 ** (min(failures, 4) - 1)))
+            return base * random.uniform(0.8, 1.2)
         return 0.0
 
     def _record_provider_success(
@@ -1856,7 +1858,10 @@ class Service:
                 "unknown_provider",
                 {"available": self.registry.ordered_ids() + list(AGENTIC_PROVIDERS) + list(AGENT_CREDENTIALS)},
             )
-        stored = keychain.get_keychain_key(provider_id)
+        try:
+            stored = keychain.get_keychain_key(provider_id)
+        except keychain.KeychainError as exc:
+            raise RpcError(str(exc), EXIT_ERROR, "keystore_error") from exc
         source: str | None = keychain.stored_source() if stored else None
         if not stored:
             env_key, _var = keychain.env_key(meta.get("api_key_env") or [])
@@ -6864,9 +6869,7 @@ class Service:
             deadline = None if total_timeout is None else loop.time() + total_timeout
             for idx, target in enumerate(targets):
                 if deadline is None:
-                    call_timeout: float | None = (
-                        None if target.get("provider") == "freebuff" else provider_timeout
-                    )
+                    call_timeout = provider_timeout
                 else:
                     remaining = deadline - loop.time()
                     if remaining <= 0.02:
