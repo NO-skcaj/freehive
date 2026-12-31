@@ -14,6 +14,7 @@ import contextlib
 import copy
 import getpass
 import json
+import math
 import os
 import signal
 import subprocess
@@ -75,6 +76,26 @@ class ServiceUnavailable(Exception):
 class Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:  # type: ignore[override]
         raise UsageError(message)
+
+
+def positive_finite_float(text: str) -> float:
+    try:
+        value = float(text)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be a positive finite number")
+    return value
+
+
+def positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +367,8 @@ def print_error(message: str, json_mode: bool, data: dict[str, Any] | None = Non
             for k, v in data.items():
                 if k not in ("exit_code", "kind"):
                     obj[k] = v
-        emit_json(obj)
+        sys.stderr.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stderr.flush()
     else:
         sys.stderr.write(f"error: {message}\n")
 
@@ -976,15 +998,19 @@ def format_delegate_human(res: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def read_stdin_text(what: str) -> str:
+    if sys.stdin.isatty():
+        raise UsageError(f"{what} is required (pass it as an argument or pipe it on standard input)")
+    data = sys.stdin.read()
+    text = data.rstrip("\n") if data.strip() else ""
+    if not text.strip():
+        raise UsageError(f"{what} is empty")
+    return text
+
+
 def read_prompt(arg: str | None) -> str:
     if arg is None or arg == "-":
-        if sys.stdin.isatty():
-            raise UsageError("prompt is required (pass it as an argument or pipe it on standard input)")
-        data = sys.stdin.read()
-        prompt = data.rstrip("\n") if data.strip() else ""
-        if not prompt.strip():
-            raise UsageError("prompt is empty")
-        return prompt
+        return read_stdin_text("prompt")
     if not arg.strip():
         raise UsageError("prompt is empty")
     return arg
@@ -1554,13 +1580,7 @@ async def cmd_tui_view(args: argparse.Namespace, json_mode: bool) -> int:
 async def cmd_tui_send(args: argparse.Namespace, json_mode: bool) -> int:
     text = args.text
     if text is None or text == "-":
-        if sys.stdin.isatty():
-            raise UsageError("text is required (pass it as an argument or pipe it on standard input)")
-        text = sys.stdin.read()
-        if text.strip():
-            text = text[:-1] if text.endswith("\n") else text
-        if not text.strip():
-            raise UsageError("text is empty")
+        text = read_stdin_text("text")
     params: dict[str, Any] = {"id": args.id, "text": text}
     if args.enter:
         params["enter"] = True
@@ -1625,7 +1645,7 @@ async def cmd_web(args: argparse.Namespace, json_mode: bool) -> int:
     token = load_or_create_token(None)
     url = build_web_url(host, port, token)
     if json_mode:
-        emit_json({"url": url, "host": host, "port": port, "token": token, "running": True})
+        emit_json({"url": url, "host": host, "port": port, "running": True})
     else:
         human(f"FreeHive web dashboard: {url}")
     return EXIT_OK
@@ -1678,7 +1698,7 @@ async def cmd_service_stop(args: argparse.Namespace, json_mode: bool) -> int:
     if json_mode:
         emit_json({"stopping": True, "running": not stopped, "stopped": stopped})
     else:
-        human("service: stopped")
+        human("service: stopped" if stopped else "service: did not stop")
     return EXIT_OK if stopped else EXIT_UNAVAILABLE
 
 
@@ -2000,7 +2020,7 @@ def guide_data() -> dict[str, Any]:
             "6": "run waits for approval (wait command)",
             "7": "wait or delegation timed out",
         },
-        "json_rules": "Pass --json anywhere. Successful output is one JSON object (logs --json is JSON Lines). Errors are one JSON object on stdout with error and exit_code. Set FH_JSON=1 to make JSON the default.",
+        "json_rules": "Pass --json anywhere. Successful output is one JSON object on stdout (logs --json is JSON Lines). Errors are one JSON object on stderr with error and exit_code. Set FH_JSON=1 to make JSON the default.",
         "approval_policy": [
             "File edits inside the workspace need no approval.",
             "Every shell command needs approval.",
@@ -2062,21 +2082,29 @@ def build_parser() -> Parser:
         f"  {CLI_NAME} result run_abcd1234 --json\n\n"
         f"Run '{CLI_NAME} guide --json' for a compact guide made for AI agents."
     )
+    json_parent = argparse.ArgumentParser(add_help=False)
+    json_parent.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Print one JSON object (errors go to stderr)",
+    )
     parser = Parser(
         prog=CLI_NAME,
         description="FreeHive: aggregate free-tier LLM APIs and use them as subagents.",
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        parents=[json_parent],
     )
-    parser.add_argument("--version", action="version", version=f"FreeHive ({CLI_NAME}) {VERSION}")
+    parser.add_argument("--version", action="store_true", help="Show version")
     sub = parser.add_subparsers(dest="command", metavar="<command>")
-    sub.required = True
+    sub.required = False
 
     # instance
-    p_instance = sub.add_parser("instance", help="Manage workspace instances")
+    p_instance = sub.add_parser("instance", parents=[json_parent], help="Manage workspace instances")
     sub_i = p_instance.add_subparsers(dest="instance_command", metavar="<action>")
     sub_i.required = True
-    p = sub_i.add_parser("create", help="Register a workspace")
+    p = sub_i.add_parser("create", parents=[json_parent], help="Register a workspace")
     p.add_argument("name")
     p.add_argument("--dir", required=True)
     p.add_argument("--provider", help="Free provider id or 'auto' (default: service default)")
@@ -2087,27 +2115,26 @@ def build_parser() -> Parser:
         default="freehive",
         help="Agent backend: freehive (provider adapter, default), freebuff-tui, omp, amp or interpreter",
     )
-    sub_i.add_parser("list", help="List instances")
-    p = sub_i.add_parser("remove", help="Remove an instance (never deletes workspace files)")
+    sub_i.add_parser("list", parents=[json_parent], help="List instances")
+    p = sub_i.add_parser("remove", parents=[json_parent], help="Remove an instance (never deletes workspace files)")
     p.add_argument("name")
 
     # run
-    p = sub.add_parser("run", help="Queue a background coding-agent run in an instance")
+    p = sub.add_parser("run", parents=[json_parent], help="Queue a background coding-agent run in an instance")
     p.add_argument("instance")
     p.add_argument("prompt", nargs="?", help="Prompt text, or '-' / omit to read stdin")
     p.add_argument("--provider", help="Free provider id or 'auto' (default: instance or service default)")
     p.add_argument("--model", help="Model ID from 'fh models'")
 
     # send
-    p = sub.add_parser("send", help="Queue a follow-up run in a session")
+    p = sub.add_parser("send", parents=[json_parent], help="Queue a follow-up run in a session")
     p.add_argument("session")
     p.add_argument("prompt", nargs="?", help="Prompt text, or '-' / omit to read stdin")
     p.add_argument("--provider", help="Free provider id or 'auto' (default: session route)")
     p.add_argument("--model", help="Model ID (default: session route)")
 
     # delegate
-    p = sub.add_parser(
-        "delegate",
+    p = sub.add_parser("delegate", parents=[json_parent],
         help="Run a one-shot subagent task and print its answer",
         description="Send one prompt to a free model through the provider pool. Blocks until the answer arrives. No workspace tools. Uses automatic fallback for provider 'auto'.",
     )
@@ -2116,7 +2143,7 @@ def build_parser() -> Parser:
     p.add_argument("--provider", help="Free provider id or 'auto' (default: service default)")
     p.add_argument("--model", help="Model ID (use with --provider for non-default models)")
     p.add_argument("--system", help="Extra instructions added to the role system prompt")
-    p.add_argument("--timeout", type=float, help="Total seconds to wait for an answer (default: service delegate_timeout)")
+    p.add_argument("--timeout", type=positive_finite_float, help="Total seconds to wait for an answer (default: service delegate_timeout)")
     p.add_argument(
         "--agent",
         choices=list(AGENT_IDS),
@@ -2125,14 +2152,14 @@ def build_parser() -> Parser:
     p.add_argument("--cwd", help="Working directory for freebuff-tui, omp, amp or interpreter (default: a temporary directory)")
 
     # subagents
-    sub.add_parser("subagents", help="List subagent roles and ready free provider/model targets")
+    sub.add_parser("subagents", parents=[json_parent], help="List subagent roles and ready free provider/model targets")
 
     # providers
-    p_prov = sub.add_parser("providers", help="Inspect and test free providers")
+    p_prov = sub.add_parser("providers", parents=[json_parent], help="Inspect and test free providers")
     sub_p = p_prov.add_subparsers(dest="providers_command", metavar="<action>")
     sub_p.required = True
-    sub_p.add_parser("list", help="List providers with status, credentials and cooldowns")
-    p = sub_p.add_parser("test", help="Test provider health or send a test prompt")
+    sub_p.add_parser("list", parents=[json_parent], help="List providers with status, credentials and cooldowns")
+    p = sub_p.add_parser("test", parents=[json_parent], help="Test provider health or send a test prompt")
     p.add_argument("provider", nargs="?")
     p.add_argument(
         "--mode",
@@ -2140,125 +2167,125 @@ def build_parser() -> Parser:
         default="health",
         help="health checks GET /models only; full also sends a test prompt to one model (default: health)",
     )
-    p = sub_p.add_parser("reset", help="Clear provider cooldowns")
+    p = sub_p.add_parser("reset", parents=[json_parent], help="Clear provider cooldowns")
     p.add_argument("provider", nargs="?")
 
     # models
-    p = sub.add_parser("models", help="List free models across providers")
+    p = sub.add_parser("models", parents=[json_parent], help="List free models across providers")
     p.add_argument("--provider", help="Show models for one provider")
     p.add_argument("--refresh", action="store_true", help="Refresh live model lists")
 
     # limits
-    p = sub.add_parser("limits", help="Show model usage limits, provider quotas and rate-limit headers")
+    p = sub.add_parser("limits", parents=[json_parent], help="Show model usage limits, provider quotas and rate-limit headers")
     p.add_argument("--provider", help="Show limits for one provider")
     p.add_argument("--refresh", action="store_true", help="Refresh model metadata and quota endpoints")
 
     # diagnostics
-    p = sub.add_parser("diagnostics", help="Show full diagnostics for a session or run")
+    p = sub.add_parser("diagnostics", parents=[json_parent], help="Show full diagnostics for a session or run")
     p.add_argument("session", help="Session ID (or run ID)")
 
     # usage
-    p = sub.add_parser("usage", help="Show local routing and delegation statistics")
+    p = sub.add_parser("usage", parents=[json_parent], help="Show local routing and delegation statistics")
     p.add_argument("--provider", help="Limit provider health to one provider")
 
     # status
-    p = sub.add_parser("status", help="Show run, session, instance or service state")
+    p = sub.add_parser("status", parents=[json_parent], help="Show run, session, instance or service state")
     p.add_argument("id", nargs="?")
 
     # logs
-    p = sub.add_parser("logs", help="Print or stream session events")
+    p = sub.add_parser("logs", parents=[json_parent], help="Print or stream session events")
     p.add_argument("session")
     p.add_argument("--follow", action="store_true")
 
     # result
-    p = sub.add_parser("result", help="Print the final answer and changed files")
+    p = sub.add_parser("result", parents=[json_parent], help="Print the final answer and changed files")
     p.add_argument("run")
 
     # wait
-    p = sub.add_parser("wait", help="Block until the run finishes or needs approval")
+    p = sub.add_parser("wait", parents=[json_parent], help="Block until the run finishes or needs approval")
     p.add_argument("run")
-    p.add_argument("--timeout", type=float)
+    p.add_argument("--timeout", type=positive_finite_float)
 
     # approve / deny
-    p = sub.add_parser("approve", help="Approve a pending permission request")
+    p = sub.add_parser("approve", parents=[json_parent], help="Approve a pending permission request")
     p.add_argument("request")
-    p = sub.add_parser("deny", help="Deny a pending permission request")
+    p = sub.add_parser("deny", parents=[json_parent], help="Deny a pending permission request")
     p.add_argument("request")
 
     # cancel
-    p = sub.add_parser("cancel", help="Stop a queued or active run")
+    p = sub.add_parser("cancel", parents=[json_parent], help="Stop a queued or active run")
     p.add_argument("run")
 
     # service
-    p_service = sub.add_parser("service", help="Control the background service")
+    p_service = sub.add_parser("service", parents=[json_parent], help="Control the background service")
     sub_s = p_service.add_subparsers(dest="service_command", metavar="<action>")
     sub_s.required = True
-    sub_s.add_parser("start", help="Start the service")
-    sub_s.add_parser("stop", help="Stop the service")
-    sub_s.add_parser("restart", help="Restart the service and its web dashboard")
-    sub_s.add_parser("status", help="Show service status")
+    sub_s.add_parser("start", parents=[json_parent], help="Start the service")
+    sub_s.add_parser("stop", parents=[json_parent], help="Stop the service")
+    sub_s.add_parser("restart", parents=[json_parent], help="Restart the service and its web dashboard")
+    sub_s.add_parser("status", parents=[json_parent], help="Show service status")
 
     # schedule
-    p_sched = sub.add_parser("schedule", help="Manage scheduled runs")
+    p_sched = sub.add_parser("schedule", parents=[json_parent], help="Manage scheduled runs")
     sub_sc = p_sched.add_subparsers(dest="schedule_command", metavar="<action>")
     sub_sc.required = True
-    p = sub_sc.add_parser("add", help="Queue a later run")
+    p = sub_sc.add_parser("add", parents=[json_parent], help="Queue a later run")
     p.add_argument("instance")
     p.add_argument("prompt", nargs="?")
     p.add_argument("--at", required=True, help="ISO-8601 time or relative time like +30m")
     p.add_argument("--provider", help="Free provider id or 'auto'")
     p.add_argument("--model")
-    sub_sc.add_parser("list", help="List scheduled runs")
-    p = sub_sc.add_parser("remove", help="Remove a pending scheduled run")
+    sub_sc.add_parser("list", parents=[json_parent], help="List scheduled runs")
+    p = sub_sc.add_parser("remove", parents=[json_parent], help="Remove a pending scheduled run")
     p.add_argument("id")
 
     # tui
-    p_tui = sub.add_parser("tui", help="View and control live Freebuff TUI sessions")
+    p_tui = sub.add_parser("tui", parents=[json_parent], help="View and control live Freebuff TUI sessions")
     sub_tui = p_tui.add_subparsers(dest="tui_command", metavar="<action>")
     sub_tui.required = True
-    sub_tui.add_parser("list", help="List Freebuff TUI sessions")
-    p = sub_tui.add_parser("start", help="Start a Freebuff TUI session in a workspace")
+    sub_tui.add_parser("list", parents=[json_parent], help="List Freebuff TUI sessions")
+    p = sub_tui.add_parser("start", parents=[json_parent], help="Start a Freebuff TUI session in a workspace")
     p.add_argument("cwd", help="Workspace directory for the TUI")
     p.add_argument("--name", help="Display name for the session")
-    p.add_argument("--rows", type=int, help="Terminal rows (default 36)")
-    p.add_argument("--cols", type=int, help="Terminal columns (default 110)")
-    p = sub_tui.add_parser("view", help="Show a TUI session and its rendered screen")
+    p.add_argument("--rows", type=positive_int, help="Terminal rows (default 36)")
+    p.add_argument("--cols", type=positive_int, help="Terminal columns (default 110)")
+    p = sub_tui.add_parser("view", parents=[json_parent], help="Show a TUI session and its rendered screen")
     p.add_argument("id", help="TUI session ID")
-    p = sub_tui.add_parser("send", help="Send text to a TUI session")
+    p = sub_tui.add_parser("send", parents=[json_parent], help="Send text to a TUI session")
     p.add_argument("id", help="TUI session ID")
     p.add_argument("text", nargs="?", help="Text to type, or '-' / omit to read stdin")
     p.add_argument("--enter", action="store_true", help="Press Enter after the text")
-    p = sub_tui.add_parser("key", help="Send named keys (enter, esc, tab, up, down, ctrl+c, ...)")
+    p = sub_tui.add_parser("key", parents=[json_parent], help="Send named keys (enter, esc, tab, up, down, ctrl+c, ...)")
     p.add_argument("id", help="TUI session ID")
     p.add_argument("key", nargs="+", help="Key names")
-    p = sub_tui.add_parser("resize", help="Resize the TUI terminal")
+    p = sub_tui.add_parser("resize", parents=[json_parent], help="Resize the TUI terminal")
     p.add_argument("id", help="TUI session ID")
-    p.add_argument("--rows", type=int, required=True)
-    p.add_argument("--cols", type=int, required=True)
-    p = sub_tui.add_parser("chat", help="Show the Freebuff chat messages read from the TUI chat log")
+    p.add_argument("--rows", type=positive_int, required=True)
+    p.add_argument("--cols", type=positive_int, required=True)
+    p = sub_tui.add_parser("chat", parents=[json_parent], help="Show the Freebuff chat messages read from the TUI chat log")
     p.add_argument("id", help="TUI session ID")
-    p = sub_tui.add_parser("stop", help="Close a TUI session")
+    p = sub_tui.add_parser("stop", parents=[json_parent], help="Close a TUI session")
     p.add_argument("id", help="TUI session ID")
 
     # web
-    sub.add_parser("web", help="Show the URL of the local web dashboard run by the service")
+    sub.add_parser("web", parents=[json_parent], help="Show the URL of the local web dashboard run by the service")
 
     # auth
-    p_auth = sub.add_parser("auth", help="Manage provider API keys in the local keystore")
+    p_auth = sub.add_parser("auth", parents=[json_parent], help="Manage provider API keys in the local keystore")
     sub_a = p_auth.add_subparsers(dest="auth_command", metavar="<action>")
     sub_a.required = True
-    p = sub_a.add_parser("set", help="Store a provider API key in the local keystore (reads stdin)")
+    p = sub_a.add_parser("set", parents=[json_parent], help="Store a provider API key in the local keystore (reads stdin)")
     p.add_argument("--provider", required=True, help="Provider id, e.g. openrouter, groq, freebuff")
     p.add_argument("--name", help="Account name for an extra key (default: replace the default key)")
-    p = sub_a.add_parser("status", help="Show whether provider credentials are configured (no key values)")
+    p = sub_a.add_parser("status", parents=[json_parent], help="Show whether provider credentials are configured (no key values)")
     p.add_argument("--provider", help="Show only one provider")
-    p = sub_a.add_parser("remove", help="Remove a provider API key from the local keystore")
+    p = sub_a.add_parser("remove", parents=[json_parent], help="Remove a provider API key from the local keystore")
     p.add_argument("--provider", required=True, help="Provider id")
     p.add_argument("--name", help="Remove only this named account (default: remove all keys for the provider)")
 
     # guide / version
-    sub.add_parser("guide", help="Print a compact usage guide for AI agents")
-    sub.add_parser("version", help="Show version")
+    sub.add_parser("guide", parents=[json_parent], help="Print a compact usage guide for AI agents")
+    sub.add_parser("version", parents=[json_parent], help="Show version")
 
     return parser
 
@@ -2366,22 +2393,22 @@ async def run_command(args: argparse.Namespace, json_mode: bool) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
-    json_mode = os.environ.get("FH_JSON", "").strip().lower() in ("1", "true", "yes", "on")
-    filtered: list[str] = []
-    for item in raw:
-        if item == "--json":
-            json_mode = True
-        else:
-            filtered.append(item)
-
+    env_json = os.environ.get("FH_JSON", "").strip().lower() in ("1", "true", "yes", "on")
     parser = build_parser()
     try:
-        args = parser.parse_args(filtered)
+        args = parser.parse_args(raw)
     except UsageError as exc:
-        print_error(str(exc), json_mode, exit_code=EXIT_USAGE)
+        print_error(str(exc), env_json, exit_code=EXIT_USAGE)
         return EXIT_USAGE
-    except SystemExit as exc:  # --help / --version
+    except SystemExit as exc:  # --help
         return int(exc.code or 0)
+    if not getattr(args, "command", None):
+        if getattr(args, "version", False):
+            args.command = "version"
+        else:
+            print_error("a command is required", env_json, exit_code=EXIT_USAGE)
+            return EXIT_USAGE
+    json_mode = bool(getattr(args, "json", False)) or env_json
 
     try:
         code = asyncio.run(run_command(args, json_mode))

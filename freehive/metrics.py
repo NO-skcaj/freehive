@@ -58,6 +58,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .common import data_dir, new_id
+from .reviews import VERDICTS, compute_overall
 
 ALLOWED_CALL_SOURCES: tuple[str, ...] = (
     "run",
@@ -69,6 +70,7 @@ ALLOWED_CALL_SOURCES: tuple[str, ...] = (
 )
 _PROBE_SOURCE = "probe"
 _REVIEW_STATUS_COMPLETED = "completed"
+_REVIEW_STATUS_FAILED = "failed"
 _DEFAULT_ACCOUNT = "default"
 _ERROR_TYPE_RE = re.compile(r"[^a-z0-9_.-]+")
 _MAX_ERROR_TYPE_LEN = 48
@@ -613,55 +615,79 @@ class MetricsStore:
         in ``usage_report()``. ``error`` is stored as a short error type code.
         Returns None when ``review_id`` is unknown.
         """
-        if overall is not None:
-            try:
-                overall_check = float(overall)
-            except (TypeError, ValueError):
-                overall_check = None
-            if overall_check is not None and (overall_check < 0.0 or overall_check > 5.0):
-                return self._get_review(review_id)
-        updates: dict[str, Any] = {
-            "status": _norm_lower(status) or _REVIEW_STATUS_COMPLETED,
-            "finished_at": time.time() if finished_at is None else float(finished_at),
-        }
-        if correctness is not None:
-            updates["correctness"] = int(correctness)
-        if completeness is not None:
-            updates["completeness"] = int(completeness)
-        if instruction_following is not None:
-            updates["instruction_following"] = int(instruction_following)
-        if overall is not None:
-            updates["overall"] = float(overall)
-        if verdict is not None:
-            updates["verdict"] = str(verdict)
-        if summary is not None:
-            updates["summary"] = str(summary)
-        if issues is not None:
-            updates["issues"] = _encode_issues(issues)
-        cleaned_error = _clean_error_type(error)
-        if cleaned_error is not None:
-            updates["error"] = cleaned_error
-        if raw is not None:
-            updates["raw"] = _json_text(raw)
-        if worker_provider is not None:
-            updates["worker_provider"] = _norm_lower(worker_provider)
-        if worker_model is not None:
-            updates["worker_model"] = _norm(worker_model)
-        if worker_account is not None:
-            updates["worker_account"] = _norm_lower(worker_account)
-        if worker_agent is not None:
-            updates["worker_agent"] = _norm_lower(worker_agent)
-        if reviewer_provider is not None:
-            updates["reviewer_provider"] = _norm_lower(reviewer_provider)
-        if reviewer_model is not None:
-            updates["reviewer_model"] = _norm(reviewer_model)
-        if reviewer_account is not None:
-            updates["reviewer_account"] = _norm_lower(reviewer_account)
-        if reviewer_agent is not None:
-            updates["reviewer_agent"] = _norm_lower(reviewer_agent)
+        status_n = _norm_lower(status) or _REVIEW_STATUS_COMPLETED
+        if status_n not in (_REVIEW_STATUS_COMPLETED, _REVIEW_STATUS_FAILED):
+            raise ValueError("review status must be 'completed' or 'failed'")
         with self._lock:
-            if self._row("SELECT id FROM task_reviews WHERE id = ?", (review_id,)) is None:
+            current = self._row("SELECT status FROM task_reviews WHERE id = ?", (review_id,))
+            if current is None:
                 return None
+            current_status = _norm_lower(current["status"])
+            if current_status != "pending":
+                return self._get_review(review_id)
+            updates: dict[str, Any] = {
+                "status": status_n,
+                "finished_at": time.time() if finished_at is None else float(finished_at),
+            }
+            scores: dict[str, int] = {}
+            for name, value in (
+                ("correctness", correctness),
+                ("completeness", completeness),
+                ("instruction_following", instruction_following),
+            ):
+                if value is None:
+                    continue
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > 5:
+                    return self._get_review(review_id)
+                scores[name] = value
+                updates[name] = value
+            overall_value: float | None = None
+            if len(scores) == 3:
+                overall_value = compute_overall(
+                    scores["correctness"], scores["completeness"], scores["instruction_following"]
+                )
+            elif overall is not None:
+                try:
+                    candidate = float(overall)
+                except (TypeError, ValueError):
+                    return self._get_review(review_id)
+                if candidate != candidate or candidate < 1.0 or candidate > 5.0:
+                    return self._get_review(review_id)
+                overall_value = candidate
+            if overall_value is not None:
+                updates["overall"] = overall_value
+            if verdict is not None:
+                verdict_n = str(verdict).strip().lower()
+                if verdict_n not in VERDICTS:
+                    return self._get_review(review_id)
+                updates["verdict"] = verdict_n
+            if summary is not None:
+                if not isinstance(summary, str):
+                    return self._get_review(review_id)
+                updates["summary"] = summary
+            if issues is not None:
+                if not isinstance(issues, (list, tuple)):
+                    return self._get_review(review_id)
+                updates["issues"] = _encode_issues(issues)
+            cleaned_error = _clean_error_type(error)
+            if status_n == _REVIEW_STATUS_COMPLETED:
+                updates["error"] = None
+            elif cleaned_error is not None:
+                updates["error"] = cleaned_error
+            if raw is not None:
+                updates["raw"] = _json_text(raw)
+            for name, value in (
+                ("worker_provider", worker_provider),
+                ("worker_model", worker_model),
+                ("worker_account", worker_account),
+                ("worker_agent", worker_agent),
+                ("reviewer_provider", reviewer_provider),
+                ("reviewer_model", reviewer_model),
+                ("reviewer_account", reviewer_account),
+                ("reviewer_agent", reviewer_agent),
+            ):
+                if value is not None:
+                    updates[name] = _norm_lower(value) if name.endswith(("provider", "account", "agent")) else _norm(value)
             assignments = ", ".join(f"{name} = ?" for name in updates)
             self.db.conn.execute(
                 f"UPDATE task_reviews SET {assignments} WHERE id = ?",

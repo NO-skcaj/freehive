@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 import signal
 import time
 from contextlib import suppress
@@ -146,6 +147,8 @@ def normalize_tests(value: Any, requirements: list[str] | None = None) -> list[d
                 ("requirement", "requirement_index", "requirementIndex", "covers", "requirement_id"),
             )
             requirement = _requirement_index(raw_req, reqs)
+            if requirement is None and len(reqs) == 1:
+                requirement = 1
             timeout = _test_timeout(first_field(item, ("timeout", "timeout_s", "timeoutSeconds")))
             if kind in ("answer", "answer_check", "result", "response", "answer-only") and not command:
                 kind = "answer"
@@ -222,11 +225,30 @@ async def _run_command(workspace: str, command: str, timeout: float) -> dict[str
             "duration_ms": 0,
             "output": f"Workspace folder does not exist: {workspace}",
         }
-    env = os.environ.copy()
-    env["FH_PROJECT_DIR"] = workspace
     try:
-        proc = await asyncio.create_subprocess_shell(
-            command,
+        argv = shlex.split(command)
+    except ValueError as exc:
+        argv = []
+        parse_error = f"Invalid test command: {exc}"
+    else:
+        parse_error = ""
+    if not argv:
+        return {
+            "passed": False,
+            "exit_code": None,
+            "timed_out": False,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "output": parse_error or "Test command is empty.",
+        }
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": workspace,
+        "FH_PROJECT_DIR": workspace,
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+    }
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
             cwd=workspace,
             env=env,
             stdout=asyncio.subprocess.PIPE,
@@ -315,7 +337,7 @@ async def run_tests(
         )
     failed = [item for item in results if not item.get("passed")]
     linked = {int(item["requirement"]) for item in specs if item.get("requirement")}
-    uncovered = [index for index in range(1, len(reqs) + 1) if linked and index not in linked]
+    uncovered = [index for index in range(1, len(reqs) + 1) if index not in linked]
     if not specs:
         error = "No tests were defined."
     elif uncovered:
@@ -348,8 +370,26 @@ def fallback_requirement(label: str) -> str:
 
 
 def fallback_task_tests(requirements: list[str]) -> list[dict[str, Any]]:
-    return normalize_tests([{"name": "worker completed task", "type": "answer"}], requirements)
+    reqs = normalize_requirements(requirements)
+    if not reqs:
+        return normalize_tests([{"name": "worker completed task", "type": "answer"}])
+    return normalize_tests(
+        [
+            {"name": f"worker completed requirement {index}", "type": "answer", "requirement": index}
+            for index in range(1, len(reqs) + 1)
+        ],
+        reqs,
+    )
 
 
 def fallback_plan_tests(requirements: list[str]) -> list[dict[str, Any]]:
-    return normalize_tests([{"name": "all tasks succeeded", "type": "tasks"}], requirements)
+    reqs = normalize_requirements(requirements)
+    if not reqs:
+        return normalize_tests([{"name": "all tasks succeeded", "type": "tasks"}])
+    return normalize_tests(
+        [
+            {"name": f"all tasks succeeded for requirement {index}", "type": "tasks", "requirement": index}
+            for index in range(1, len(reqs) + 1)
+        ],
+        reqs,
+    )

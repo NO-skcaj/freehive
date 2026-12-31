@@ -485,7 +485,7 @@ class MetricsTestCase(unittest.TestCase):
         self.assertEqual(finished["correctness"], 5)
         self.assertEqual(finished["completeness"], 4)
         self.assertEqual(finished["instruction_following"], 5)
-        self.assertEqual(finished["overall"], 5.0)
+        self.assertEqual(finished["overall"], 4.7)
         self.assertEqual(finished["verdict"], "pass")
         self.assertEqual(finished["summary"], "Good work")
         self.assertEqual(finished["issues"], ["minor nit"])
@@ -495,8 +495,8 @@ class MetricsTestCase(unittest.TestCase):
         report = store.usage_report()
         bucket = report["by_key"][worker_key]
         self.assertEqual(bucket["review_count"], 1)
-        self.assertAlmostEqual(bucket["review_avg"], 5.0)
-        self.assertAlmostEqual(bucket["quality_score"], quality_score(1, 1, 5.0))
+        self.assertAlmostEqual(bucket["review_avg"], 4.7)
+        self.assertAlmostEqual(bucket["quality_score"], quality_score(1, 1, 4.7))
         self.assertGreater(bucket["quality_score"], before["by_key"][worker_key]["quality_score"])
         for other in (
             report["by_provider"]["openrouter"],
@@ -504,10 +504,10 @@ class MetricsTestCase(unittest.TestCase):
             report["by_agent"]["coder"],
         ):
             self.assertEqual(other["review_count"], 1)
-            self.assertAlmostEqual(other["review_avg"], 5.0)
-            self.assertAlmostEqual(other["quality_score"], quality_score(1, 1, 5.0))
+            self.assertAlmostEqual(other["review_avg"], 4.7)
+            self.assertAlmostEqual(other["quality_score"], quality_score(1, 1, 4.7))
         self.assertEqual(report["summary"]["review_count"], 1)
-        self.assertAlmostEqual(report["summary"]["review_avg"], 5.0)
+        self.assertAlmostEqual(report["summary"]["review_avg"], 4.7)
         # The reviewer key is not credited with the worker's review.
         self.assertEqual(report["by_key"][reviewer_key]["review_count"], 0)
         self.assertEqual(report["by_key"][reviewer_key]["calls"], 1)
@@ -520,11 +520,11 @@ class MetricsTestCase(unittest.TestCase):
         report = store.usage_report()
         bucket = report["by_key"][worker_key]
         self.assertEqual(bucket["review_count"], 2)
-        self.assertAlmostEqual(bucket["review_avg"], 4.0)
-        self.assertAlmostEqual(bucket["quality_score"], quality_score(1, 1, 4.0))
-        self.assertAlmostEqual(report["by_agent"]["coder"]["review_avg"], 4.0)
-        self.assertAlmostEqual(report["by_model"]["openrouter/m-good"]["review_avg"], 4.0)
-        self.assertAlmostEqual(report["by_provider"]["openrouter"]["review_avg"], 4.0)
+        self.assertAlmostEqual(bucket["review_avg"], 3.85)
+        self.assertAlmostEqual(bucket["quality_score"], quality_score(1, 1, 3.85))
+        self.assertAlmostEqual(report["by_agent"]["coder"]["review_avg"], 3.85)
+        self.assertAlmostEqual(report["by_model"]["openrouter/m-good"]["review_avg"], 3.85)
+        self.assertAlmostEqual(report["by_provider"]["openrouter"]["review_avg"], 3.85)
         self.assertEqual(report["summary"]["review_count"], 2)
 
         # Failed, unscored and out-of-range reviews do not contribute.
@@ -546,14 +546,14 @@ class MetricsTestCase(unittest.TestCase):
         report = store.usage_report()
         bucket = report["by_key"][worker_key]
         self.assertEqual(bucket["review_count"], 2)
-        self.assertAlmostEqual(bucket["review_avg"], 4.0)
-        self.assertAlmostEqual(bucket["quality_score"], quality_score(1, 1, 4.0))
+        self.assertAlmostEqual(bucket["review_avg"], 3.85)
+        self.assertAlmostEqual(bucket["quality_score"], quality_score(1, 1, 3.85))
         self.assertEqual(report["summary"]["review_count"], 2)
-        self.assertAlmostEqual(report["summary"]["review_avg"], 4.0)
+        self.assertAlmostEqual(report["summary"]["review_avg"], 3.85)
 
         # List and latest filters.
         self.assertEqual(len(store.list_reviews(project="proj", task_id="t1")), 6)
-        self.assertEqual(len(store.list_reviews(project="proj", task_id="t1", status="completed")), 4)
+        self.assertEqual(len(store.list_reviews(project="proj", task_id="t1", status="completed")), 3)
         self.assertEqual(len(store.list_reviews(project="proj", task_id="t1", status="failed")), 1)
         self.assertEqual(len(store.list_reviews(project="proj", task_id="t1", limit=2)), 2)
         self.assertEqual(

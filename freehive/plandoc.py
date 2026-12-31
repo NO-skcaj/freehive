@@ -198,12 +198,17 @@ def _resolve_dependency(
         if text in old_ids:
             return old_ids[text]
         lower = text.lower()
+        explicit = False
         if lower.startswith("task_"):
             lower = lower[5:]
+            explicit = True
         elif lower.startswith("t") and lower[1:].isdigit():
             lower = lower[1:]
-        if lower.isdigit():
+            explicit = True
+        if lower.isdigit() and not explicit:
             number = int(lower)
+        elif lower.isdigit() and explicit:
+            raise ValueError(f"unknown dependency '{value}'")
     if number is None:
         raise ValueError(f"unknown dependency '{value}'")
     if number < 1 or number > len(assigned_ids):
@@ -239,9 +244,12 @@ def normalize_manual_tasks(
         used.add(task_id)
         assigned_ids.append(task_id)
     old_ids: dict[str, str] = {}
-    for old_id, old_task in existing_by_id.items():
-        if old_id in used:
-            old_ids[old_id] = old_id
+    for index, item in enumerate(raw_tasks, start=1):
+        if not isinstance(item, dict):
+            continue
+        raw_old = str(item.get("id") or "").strip()
+        if raw_old and raw_old in existing_by_id:
+            old_ids[raw_old] = assigned_ids[index - 1]
     tasks: list[dict[str, Any]] = []
     raw_deps: list[Any] = []
     for index, item in enumerate(raw_tasks, start=1):
@@ -301,24 +309,32 @@ def normalize_manual_tasks(
         if not dep_present:
             dep_value = old.get("depends_on") or []
         raw_deps.append(dep_value)
-        tasks.append(
-            {
-                "id": task_id,
-                "title": title[:200],
-                "prompt": prompt,
-                "role": role,
-                "status": "pending",
-                "agent": None,
-                "files": file_info["files"],
-                "file_mode": file_info["file_mode"],
-                "read_only": file_info["read_only"],
-                "depends_on": [],
-                "requirements": requirements,
-                "tests": tests,
-                "test_failures": 0,
-                "test_restarts": 0,
-            }
-        )
+        task_row: dict[str, Any] = {
+            "id": task_id,
+            "title": title[:200],
+            "prompt": prompt,
+            "role": role,
+            "status": "pending",
+            "agent": None,
+            "files": file_info["files"],
+            "file_mode": file_info["file_mode"],
+            "read_only": file_info["read_only"],
+            "depends_on": [],
+            "requirements": requirements,
+            "tests": tests,
+            "test_failures": 0,
+            "test_restarts": 0,
+        }
+        for runtime_key in (
+            "review_feedback",
+            "review_feedback_history",
+            "review_restarts",
+            "continuation",
+            "verification",
+        ):
+            if runtime_key in old:
+                task_row[runtime_key] = copy.deepcopy(old[runtime_key])
+        tasks.append(task_row)
     for task, raw_dep in zip(tasks, raw_deps):
         if isinstance(raw_dep, str):
             raw_dep = [part.strip() for part in raw_dep.split(",") if part.strip()]

@@ -174,28 +174,3 @@ def env_key(env_names: list[str] | tuple[str, ...] | None) -> tuple[str | None, 
         if value and value.strip():
             return value.strip(), str(name)
     return None, None
-
-
-def resolve_key(provider_id: str, env_names: list[str] | tuple[str, ...] | None = None) -> str | None:
-    """Stored key first, environment fallback. Never logs the value."""
-    key = get_keychain_key(provider_id)
-    if key:
-        return key
-    key, _ = env_key(env_names)
-    return key
-
-
-def credential_source(
-    provider_id: str, env_names: list[str] | tuple[str, ...] | None = None
-) -> tuple[str | None, str | None]:
-    """Return (source, detail).
-
-    ``source`` is ``"keystore"``, ``"environment"`` or ``None``.
-    ``detail`` is the environment variable name for environment credentials.
-    """
-    if get_keychain_key(provider_id):
-        return stored_source(), None
-    key, var = env_key(env_names)
-    if key:
-        return "environment", var
-    return None, None

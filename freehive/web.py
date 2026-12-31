@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import signal
@@ -38,6 +39,8 @@ from .common import (
     iso_time,
 )
 from .webui import INDEX_HTML
+
+log = logging.getLogger(__name__)
 
 MAX_BODY = 4 * 1024 * 1024
 TERMINAL_RUN_STATUSES = ("succeeded", "failed", "cancelled", "interrupted")
@@ -505,7 +508,11 @@ def handle_post(app: WebServer, segs: list[str], body: dict[str, Any]) -> Any:
                 params[key] = body[key]
         return rpc("project.plan.revise", params)
     if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "plan" and segs[4] == "approve":
-        return rpc("project.plan.approve", {"project": segs[2]})
+        params = {"project": segs[2]}
+        for key in ("reviewed_shell_tests", "confirm_shell_tests"):
+            if body.get(key) is not None:
+                params[key] = body[key]
+        return rpc("project.plan.approve", params)
     if len(segs) == 5 and segs[:2] == ["api", "projects"] and segs[3] == "tasks" and segs[4] == "restart":
         params = {"project": segs[2]}
         task = body.get("task") if body.get("task") is not None else body.get("task_id")
@@ -586,7 +593,7 @@ def handle_post(app: WebServer, segs: list[str], body: dict[str, Any]) -> Any:
     if segs == ["api", "delegate"]:
         params = _optional(body, ("prompt", "role", "provider", "model", "agent", "cwd", "system", "timeout"))
         params["prompt"] = _require(body, "prompt")
-        return rpc("delegate.run", params, timeout=None)
+        return rpc("delegate.run", params, timeout=3600.0)
     if segs == ["api", "tui"]:
         params = _optional(body, ("cwd", "name", "rows", "cols", "origin"))
         params["cwd"] = _require(body, "cwd")
@@ -686,6 +693,8 @@ def make_handler(app: WebServer) -> type[BaseHTTPRequestHandler]:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 raise ApiError(400, "invalid Content-Length", kind="invalid_params")
+            if length < 0:
+                raise ApiError(400, "invalid Content-Length", kind="invalid_params")
             if length > MAX_BODY:
                 raise ApiError(413, "request body is too large", kind="too_large")
             raw = self.rfile.read(length) if length else b""
@@ -743,8 +752,13 @@ def make_handler(app: WebServer) -> type[BaseHTTPRequestHandler]:
                 self._send_json(exc.status, exc.payload())
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except Exception as exc:  # pragma: no cover - defensive
-                self._send_json(500, {"error": f"internal error: {exc}", "kind": "internal_error"})
+            except Exception:  # pragma: no cover - defensive
+                request_id = secrets.token_hex(6)
+                log.exception("web request failed [%s] %s %s", request_id, method, self.path)
+                self._send_json(
+                    500,
+                    {"error": "internal error", "kind": "internal_error", "request_id": request_id},
+                )
 
         def do_GET(self) -> None:  # noqa: N802
             self._handle("GET")

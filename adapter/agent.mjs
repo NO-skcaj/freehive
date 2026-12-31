@@ -22,7 +22,7 @@ import path from "node:path";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 function envInt(name, fallback, min, max) {
   const raw = process.env[name];
@@ -351,12 +351,16 @@ function runShell(command, cwd, timeoutS) {
     let errChars = 0;
     let timedOut = false;
     let done = false;
+    const safeEnv = {};
+    for (const key of ["PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "TERM", "USER", "SHELL"]) {
+      if (typeof process.env[key] === "string") safeEnv[key] = process.env[key];
+    }
     const child = spawn(command, {
       cwd,
       shell: true,
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
-      env: process.env,
+      env: safeEnv,
     });
     currentChild = child;
     const finish = (exitCode) => {
@@ -920,7 +924,24 @@ async function callModel(target, messages, scope = "main") {
   const chatPath = rawChatPath.startsWith("/") ? rawChatPath : `/${rawChatPath}`;
   const chatUrl = `${baseUrl}${chatPath}`;
   const headers = { "Content-Type": "application/json", Accept: "application/json" };
+  if (target.extraHeaders && typeof target.extraHeaders === "object") {
+    for (const [name, value] of Object.entries(target.extraHeaders)) {
+      if (typeof value === "string" && value) headers[name] = value;
+    }
+  }
   if (target.apiKey) headers.Authorization = `Bearer ${target.apiKey}`;
+  if (target.sessionHeader) {
+    let firstUser = "";
+    for (const message of messages) {
+      if (message && message.role === "user" && typeof message.content === "string") {
+        firstUser = message.content;
+        break;
+      }
+    }
+    headers[target.sessionHeader] = firstUser
+      ? createHash("sha256").update(firstUser, "utf8").digest("hex").slice(0, 32)
+      : "freehive";
+  }
   let response;
   let raw = "";
   const started = Date.now();
@@ -1175,6 +1196,19 @@ function validateTargets(list) {
       typeof t.chatPath === "string" ? t.chatPath : typeof t.chat_path === "string" ? t.chat_path : "/chat/completions";
     let chatPath = rawChatPath.trim() || "/chat/completions";
     if (!chatPath.startsWith("/")) chatPath = `/${chatPath}`;
+    const sessionHeader =
+      typeof t.sessionHeader === "string" ? t.sessionHeader : typeof t.session_header === "string" ? t.session_header : "";
+    const rawExtra = t.extraHeaders !== undefined ? t.extraHeaders : t.extra_headers;
+    const extraHeaders = {};
+    if (rawExtra && typeof rawExtra === "object" && !Array.isArray(rawExtra)) {
+      for (const [name, value] of Object.entries(rawExtra)) {
+        const lower = name.toLowerCase();
+        if (typeof value !== "string" || !value) continue;
+        if (lower === "authorization" || lower === "content-type" || lower === "accept") continue;
+        extraHeaders[name] = value;
+      }
+    }
+    const flavor = typeof t.flavor === "string" && t.flavor ? t.flavor : "openai";
     normalized.push({
       provider: t.provider,
       label: typeof t.label === "string" && t.label ? t.label : t.provider,
@@ -1184,6 +1218,9 @@ function validateTargets(list) {
       model: t.model,
       chatPath,
       roles: Array.isArray(t.roles) ? t.roles : ["general"],
+      sessionHeader,
+      extraHeaders,
+      flavor,
     });
   }
   return normalized;

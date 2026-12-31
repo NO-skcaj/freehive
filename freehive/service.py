@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import shutil
 import signal
@@ -338,62 +339,6 @@ class Connection:
 # ---------------------------------------------------------------------------
 # Active run state
 # ---------------------------------------------------------------------------
-
-
-def usage_report(service_or_metrics: Any = None) -> dict[str, Any]:
-    """Return the metrics usage report for a Service or MetricsStore."""
-    metrics = getattr(service_or_metrics, "metrics", service_or_metrics)
-    if metrics is not None and hasattr(metrics, "usage_report"):
-        return metrics.usage_report()
-    return {
-        "summary": {},
-        "by_key": {},
-        "by_provider": {},
-        "by_model": {},
-        "by_agent": {},
-        "errors": {},
-    }
-
-
-def route_call(
-    registry: Any,
-    service: Any = None,
-    metrics: Any = None,
-    *,
-    provider: str | None = None,
-    model: str | None = None,
-    role: str | None = None,
-    **kwargs: Any,
-) -> dict[str, Any]:
-    """Assemble a scored route choice for a provider/model selection."""
-    provider_n = str(provider or "").strip().lower() or None
-    model_n = str(model or "").strip() or None
-    if provider_n and model_n:
-        return {"provider": provider_n, "model": model_n, "score": 0.5, "targets": []}
-    targets: list[dict[str, Any]] = []
-    if registry is not None and hasattr(registry, "ordered_ids"):
-        for pid in registry.ordered_ids():
-            if provider_n and pid != provider_n:
-                continue
-            info = registry.get(pid) if hasattr(registry, "get") else {}
-            info = info or {}
-            if not info.get("enabled"):
-                continue
-            if role and info.get("roles") and role not in info["roles"]:
-                continue
-            targets.append(
-                {
-                    "provider": pid,
-                    "model": model_n or info.get("default_model") or "",
-                    "score": 0.5,
-                }
-            )
-    result: dict[str, Any] = {"targets": targets, "score": 0.5}
-    if provider_n:
-        result["provider"] = provider_n
-    if model_n:
-        result["model"] = model_n
-    return result
 
 
 class ActiveRun:
@@ -1435,6 +1380,8 @@ class Service:
                 self.registry.refresh_order()
             if updates.get("always_approve") is True:
                 for appr in self.db.pending_approvals():
+                    if str(appr.get("kind") or "").strip().lower() == "shell":
+                        continue
                     with suppress(Exception):
                         await self._resolve_approval_request(appr["id"], True, soft=True)
         view = self._settings_view()
@@ -3400,6 +3347,20 @@ class Service:
             "project": self._project_view(self.db.get_project(project_name) or project),
         }
 
+    @staticmethod
+    def _plan_shell_test_count(plan: dict[str, Any]) -> int:
+        count = 0
+        for spec in plan.get("tests") or []:
+            if isinstance(spec, dict) and str(spec.get("type") or "").lower() == "command":
+                count += 1
+        for task in plan.get("tasks") or []:
+            if not isinstance(task, dict):
+                continue
+            for spec in task.get("tests") or []:
+                if isinstance(spec, dict) and str(spec.get("type") or "").lower() == "command":
+                    count += 1
+        return count
+
     async def rpc_project_plan_approve(self, params: dict[str, Any], conn: Connection) -> dict[str, Any]:
         project_name = self._require_string(params, "project", "project name").strip()
         project = self.db.get_project(project_name)
@@ -3426,8 +3387,18 @@ class Service:
             approved = plandoc.validate_plan(plan)
         except ValueError as exc:
             raise RpcError(str(exc), EXIT_USAGE, "invalid_params") from exc
+        shell_tests = self._plan_shell_test_count(approved)
+        reviewed = params.get("reviewed_shell_tests") is True or params.get("confirm_shell_tests") is True
+        if shell_tests and not reviewed:
+            raise RpcError(
+                "The plan has shell test commands. Review them and confirm (reviewed_shell_tests) before approving.",
+                EXIT_USAGE,
+                "shell_tests_not_reviewed",
+                {"shell_tests": shell_tests},
+            )
         now = time.time()
         approved["status"] = "running"
+        approved["reviewed_shell_tests"] = bool(reviewed)
         approved["error"] = None
         approved["hint"] = None
         approved["started_at"] = iso_time(now)
@@ -3734,6 +3705,23 @@ class Service:
         worker_model = task.get("model")
         worker_account = task.get("account")
         worker_agent = task.get("agent") or task.get("worker") or task.get("agent_type")
+        requested_provider = params.get("provider") or params.get("reviewer_provider")
+        requested_model = params.get("model") or params.get("reviewer_model")
+        requested_account = params.get("reviewer_account") or params.get("account")
+        if requested_provider and requested_model:
+            if not reviews.is_independent(
+                worker_provider,
+                worker_model,
+                worker_account,
+                requested_provider,
+                requested_model,
+                requested_account,
+            ):
+                raise RpcError(
+                    "reviewer must use a different provider, model or account than the worker",
+                    EXIT_USAGE,
+                    "invalid_params",
+                )
         review = metrics.create_review(
             project=project_name,
             task_id=task_id,
@@ -3774,10 +3762,20 @@ class Service:
             "system": reviews.REVIEW_SYSTEM_PROMPT,
             "timeout": float(params.get("timeout") or self.cfg.get("delegate_timeout") or 120.0),
         }
-        if params.get("provider") or params.get("reviewer_provider"):
-            delegate_params["provider"] = params.get("provider") or params.get("reviewer_provider")
-        if params.get("model") or params.get("reviewer_model"):
-            delegate_params["model"] = params.get("model") or params.get("reviewer_model")
+        if requested_provider:
+            delegate_params["provider"] = requested_provider
+        if requested_model:
+            delegate_params["model"] = requested_model
+        if not requested_provider:
+            with suppress(Exception):
+                reviewer_targets = await self._resolve_route("auto", requested_model, role="reviewer")
+                picked = reviews.choose_reviewer_target(
+                    reviewer_targets, worker_provider, worker_model, worker_account
+                )
+                if picked:
+                    delegate_params["provider"] = picked.get("provider")
+                    if picked.get("model"):
+                        delegate_params["model"] = picked.get("model")
         reviewer_agent = "freehive"
         try:
             result = await self.rpc_delegate_run(
@@ -4140,53 +4138,66 @@ class Service:
                 )
                 raise RpcError(exc.message, exc.exit_code, exc.kind, data) from exc
             raise
-        target = targets[0]
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ]
-        call_timeout: float | None = None if orch == "freebuff" else timeout
-        try:
-            result = await asyncio.to_thread(
-                chat_completion, target, messages, call_timeout
-            )
-        except ModelCallError as exc:
-            rate_limit = getattr(exc, "rate_limit", None)
-            if rate_limit:
+        provider_timeout = max(1.0, float(self.cfg.get("provider_timeout") or 600.0))
+        call_timeout = min(timeout, provider_timeout)
+        transient = {"network", "timeout", "server", "rate_limit"}
+        last_error: ModelCallError | None = None
+        for target in targets:
+            for attempt in range(2):
+                try:
+                    result = await asyncio.to_thread(
+                        chat_completion, target, messages, call_timeout
+                    )
+                except ModelCallError as exc:
+                    rate_limit = getattr(exc, "rate_limit", None)
+                    if rate_limit:
+                        self._record_provider_limits(
+                            target["provider"],
+                            target["model"],
+                            rate_limit,
+                            status=exc.status,
+                            source="project",
+                            account=target.get("account"),
+                        )
+                    self._record_provider_failure(
+                        target["provider"],
+                        kind=exc.kind,
+                        message=exc.message,
+                        model=target["model"],
+                        retry_after=exc.retry_after,
+                        account=target.get("account"),
+                    )
+                    last_error = exc
+                    if exc.kind in transient and attempt == 0:
+                        await asyncio.sleep(random.uniform(0.05, 0.25))
+                        continue
+                    break
+                self._record_provider_success(
+                    target["provider"], target["model"], account=target.get("account")
+                )
                 self._record_provider_limits(
                     target["provider"],
                     target["model"],
-                    rate_limit,
-                    status=exc.status,
+                    result.get("rate_limit"),
+                    status=200,
                     source="project",
                     account=target.get("account"),
                 )
-            self._record_provider_failure(
-                target["provider"],
-                kind=exc.kind,
-                message=exc.message,
-                model=target["model"],
-                retry_after=exc.retry_after,
-                account=target.get("account"),
-            )
-            raise self._provider_rpc_error(exc) from exc
-        self._record_provider_success(target["provider"], target["model"], account=target.get("account"))
-        self._record_provider_limits(
-            target["provider"],
-            target["model"],
-            result.get("rate_limit"),
-            status=200,
-            source="project",
-            account=target.get("account"),
-        )
-        out: dict[str, Any] = {
-            "provider": target["provider"],
-            "model": target["model"],
-            "answer": result.get("content") or "",
-        }
-        if target.get("account"):
-            out["account"] = target["account"]
-        return out
+                out: dict[str, Any] = {
+                    "provider": target["provider"],
+                    "model": target["model"],
+                    "answer": result.get("content") or "",
+                }
+                if target.get("account"):
+                    out["account"] = target["account"]
+                return out
+        if last_error is None:
+            raise RpcError("No provider target could answer.", EXIT_RUN_FAILED, "no_provider")
+        raise self._provider_rpc_error(last_error) from last_error
 
     @staticmethod
     def _pick_project_worker(workers: list[dict[str, Any]], role: str, index: int) -> dict[str, Any]:
@@ -4617,7 +4628,7 @@ class Service:
                     self.db.create_approval(
                         req_id, "", "", kind, summary, detail, now, expires_at
                     )
-                    if self.cfg.get("always_approve"):
+                    if self.cfg.get("always_approve") and kind != "shell":
                         self.db.update_approval(req_id, "approved", now)
                         bridge.send(
                             {
@@ -7654,7 +7665,12 @@ class Service:
                     origin="delegate",
                     log=self.log,
                 )
-                res = await task.run(timeout=total_timeout)
+                try:
+                    res = await task.run(timeout=total_timeout)
+                except asyncio.CancelledError:
+                    with suppress(Exception):
+                        await task.cancel()
+                    raise
             finally:
                 if temp_dir:
                     shutil.rmtree(temp_dir, ignore_errors=True)
@@ -7777,7 +7793,12 @@ class Service:
                     env=env,
                     log=self.log,
                 )
-                res = await task.run(timeout=total_timeout)
+                try:
+                    res = await task.run(timeout=total_timeout)
+                except asyncio.CancelledError:
+                    with suppress(Exception):
+                        await task.cancel()
+                    raise
             finally:
                 if temp_dir:
                     shutil.rmtree(temp_dir, ignore_errors=True)
@@ -8724,27 +8745,46 @@ class Service:
 
     async def _promote_schedules(self, now: float) -> None:
         for sch in self.db.due_schedules(now):
-            inst = self.db.get_instance(sch["instance"])
-            if inst is None:
-                self.db.update_schedule(sch["id"], status="failed", error="instance not found")
-                self.log.warning("schedule %s failed: instance %s not found", sch["id"], sch["instance"])
-                self._add_notification(
-                    "schedule_failed",
-                    "Scheduled run failed",
-                    f"{sch['instance']} · instance no longer exists · {preview(sch['prompt'], 100)}",
-                    level="error",
-                    route="schedules",
-                    ref=sch["id"],
-                    ts=now,
-                )
-                continue
-            provider = sch.get("provider") or self._effective_provider(inst.get("provider"))
-            model = sch.get("model")
-            session_id, run_id = self._new_session_and_run(
-                inst, None, sch["prompt"], provider, model, now=now, extra_queued_data={"schedule": sch["id"]}
+            try:
+                await self._promote_one_schedule(sch, now)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.log.error("schedule %s failed: %s", sch.get("id"), exc)
+                with suppress(Exception):
+                    self.db.update_schedule(sch["id"], status="failed", error=str(exc)[:200])
+                    self._add_notification(
+                        "schedule_failed",
+                        "Scheduled run failed",
+                        f"{sch.get('instance')} · {preview(str(exc), 100)}",
+                        level="error",
+                        route="schedules",
+                        ref=sch["id"],
+                        ts=now,
+                    )
+
+    async def _promote_one_schedule(self, sch: dict[str, Any], now: float) -> None:
+        inst = self.db.get_instance(sch["instance"])
+        if inst is None:
+            self.db.update_schedule(sch["id"], status="failed", error="instance not found")
+            self.log.warning("schedule %s failed: instance %s not found", sch["id"], sch["instance"])
+            self._add_notification(
+                "schedule_failed",
+                "Scheduled run failed",
+                f"{sch['instance']} · instance no longer exists · {preview(sch['prompt'], 100)}",
+                level="error",
+                route="schedules",
+                ref=sch["id"],
+                ts=now,
             )
-            self.db.update_schedule(sch["id"], status="queued", run_id=run_id, session_id=session_id)
-            self.log.info("schedule %s queued run %s", sch["id"], run_id)
+            return
+        provider = sch.get("provider") or self._effective_provider(inst.get("provider"))
+        model = sch.get("model")
+        session_id, run_id = self._new_session_and_run(
+            inst, None, sch["prompt"], provider, model, now=now, extra_queued_data={"schedule": sch["id"]}
+        )
+        self.db.update_schedule(sch["id"], status="queued", run_id=run_id, session_id=session_id)
+        self.log.info("schedule %s queued run %s", sch["id"], run_id)
 
     async def _scheduler_tick(self) -> None:
         if self.shutting_down:
@@ -9071,7 +9111,7 @@ class Service:
                     appr = self.db.create_approval(
                         req_id, state.run_id, state.session_id, kind, summary, detail, now, expires_at
                     )
-                    if self.cfg.get("always_approve"):
+                    if self.cfg.get("always_approve") and kind != "shell":
                         self.db.update_approval(req_id, "approved", now)
                         with suppress(Exception):
                             if state.bridge is not None:

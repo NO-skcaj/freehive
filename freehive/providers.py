@@ -10,12 +10,14 @@ from __future__ import annotations
 import contextlib
 import copy
 import hashlib
+import http.client
 import json
 import os
 import re
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable
@@ -24,6 +26,8 @@ from . import keychain
 from .common import (
     APP_NAME,
     DEFAULT_PROVIDER,
+    _as_bool as _common_as_bool,
+    _as_list as _as_str_list,
     DEFAULT_ROLE,
     EXIT_ERROR,
     EXIT_USAGE,
@@ -513,28 +517,6 @@ def _builtin_providers() -> dict[str, dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def _as_bool(value: Any, default: bool = False) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return default
-    if isinstance(value, str):
-        text = value.strip().lower()
-        if text in ("false", "0", "no", "off", ""):
-            return False
-        if text in ("true", "1", "yes", "on"):
-            return True
-    return bool(value)
-
-
-def _as_str_list(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
-    if isinstance(value, (list, tuple)):
-        return [str(item).strip() for item in value if str(item).strip()]
-    return []
-
-
 def _as_str_dict(value: Any) -> dict[str, str]:
     if not isinstance(value, dict):
         return {}
@@ -623,11 +605,16 @@ def _build_provider(pid: str, base: dict[str, Any] | None, override: dict[str, A
     if "flavor" in override and override["flavor"] is not None:
         p["flavor"] = "freebuff" if str(override["flavor"]).strip().lower() == "freebuff" else "openai"
     if "keyless" in override:
-        p["keyless"] = _as_bool(override["keyless"], bool(p.get("keyless")))
+        p["keyless"] = _common_as_bool(override["keyless"], bool(p.get("keyless")))
     if "enabled" in override:
-        p["enabled"] = _as_bool(override["enabled"], True)
+        p["enabled"] = _common_as_bool(override["enabled"], True)
     if "models" in override and override["models"] is not None:
-        p["models"] = _as_str_list(override["models"])
+        custom_models = _as_str_list(override["models"])
+        if override.get("models_replace") is True:
+            p["models"] = custom_models
+        else:
+            base_models = [str(m).strip() for m in (p.get("models") or []) if str(m).strip()]
+            p["models"] = dedupe(custom_models + base_models)
     if "roles" in override and override["roles"] is not None:
         roles = [r.lower() for r in _as_str_list(override["roles"])]
         p["roles"] = dedupe(roles) or [DEFAULT_ROLE]
@@ -675,7 +662,7 @@ def _build_provider(pid: str, base: dict[str, Any] | None, override: dict[str, A
     p["missing_url_env"] = missing_url_env
 
     if "dynamic_models" in override and override["dynamic_models"] is not None:
-        p["dynamic_models"] = _as_bool(override["dynamic_models"], True)
+        p["dynamic_models"] = _common_as_bool(override["dynamic_models"], True)
     elif base is None:
         p["dynamic_models"] = not bool(p["models"])
     p["dynamic_models"] = bool(p.get("dynamic_models"))
@@ -755,9 +742,22 @@ def _parse_reset_seconds(value: str) -> float | None:
         return None
     try:
         seconds = float(text)
-        return max(0.0, seconds) if seconds == seconds else None
     except ValueError:
         pass
+    else:
+        if seconds != seconds or seconds in (float("inf"), float("-inf")):
+            return None
+        if seconds > 1_000_000_000:
+            return max(0.0, seconds - time.time())
+        return max(0.0, seconds)
+    iso = re.fullmatch(
+        r"P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?",
+        text,
+        re.IGNORECASE,
+    )
+    if iso and any(part is not None for part in iso.groups()):
+        days, hours, minutes, secs = (float(part or 0) for part in iso.groups())
+        return days * 86400.0 + hours * 3600.0 + minutes * 60.0 + secs
     compact = re.sub(r"\s+", "", text)
     factors = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0, "w": 604800.0}
     total = 0.0
@@ -830,6 +830,43 @@ def parse_rate_limit_headers(headers: Any) -> dict[str, Any] | None:
     return {"headers": raw, "groups": groups, "retry_after_s": retry_after_s}
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _safe_provider_url(url: str, provider: str, model: str | None = None) -> None:
+    parsed = urllib.parse.urlsplit(str(url or ""))
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not host or scheme not in ("https", "http") or (scheme == "http" and host not in _LOOPBACK_HOSTS):
+        raise ModelCallError(
+            f"Provider '{provider}' URL must use https:// (http:// is allowed only for loopback).",
+            kind="config",
+            provider=provider,
+            model=model,
+        )
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(newurl)
+        scheme = new.scheme.lower()
+        host = (new.hostname or "").lower()
+        if not host or scheme not in ("https", "http") or (scheme == "http" and host not in _LOOPBACK_HOSTS):
+            raise urllib.error.URLError("redirect to an unsafe URL was blocked")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and (new.hostname != old.hostname or new.port != old.port):
+            for name in list(new_req.headers):
+                if name.lower() in ("authorization", "x-api-key", "api-key", "cookie"):
+                    del new_req.headers[name]
+        return new_req
+
+
+def _http_open(request: urllib.request.Request, timeout: float | None) -> Any:
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    return opener.open(request, timeout=timeout)
+
+
 def _http_json(
     method: str,
     url: str,
@@ -839,6 +876,17 @@ def _http_json(
     provider: str,
     model: str | None = None,
 ) -> tuple[int, Any, bytes]:
+    if timeout is None or timeout != timeout or timeout <= 0:
+        raise ModelCallError(
+            f"Provider '{provider}' request needs a finite positive timeout.",
+            kind="config",
+            provider=provider,
+            model=model,
+        )
+    try:
+        _safe_provider_url(url, provider, model)
+    except ModelCallError:
+        raise
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     req_headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     req_headers.update(headers)
@@ -846,7 +894,7 @@ def _http_json(
         req_headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _http_open(request, timeout=timeout) as response:
             raw = response.read()
             return int(response.status), response.headers, raw
     except urllib.error.HTTPError as exc:
@@ -856,6 +904,13 @@ def _http_json(
         except Exception:
             pass
         return int(exc.code), exc.headers, raw
+    except (http.client.HTTPException, ValueError) as exc:
+        raise ModelCallError(
+            f"Provider '{provider}' returned an invalid HTTP response: {exc}",
+            kind="network",
+            provider=provider,
+            model=model,
+        ) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
         timed_out = isinstance(exc, (TimeoutError, socket.timeout)) or isinstance(
@@ -1103,11 +1158,6 @@ def _fetch_model_catalog_response(
 def fetch_model_catalog(p: dict[str, Any], api_key: str | None, timeout: float = 6.0) -> list[dict[str, Any]]:
     catalog, _headers = _fetch_model_catalog_response(p, api_key, timeout)
     return catalog
-
-
-def fetch_model_ids(p: dict[str, Any], api_key: str | None, timeout: float = 6.0) -> list[str]:
-    """GET <base_url>/models and return model IDs, applying the provider filter."""
-    return [entry["id"] for entry in fetch_model_catalog(p, api_key, timeout)]
 
 
 def chat_completion(
@@ -2096,46 +2146,3 @@ class ProviderRegistry:
                 result["hint"] = exc.hint
             return result
 
-
-def get_provider_targets(
-    registry: Any,
-    service: Any = None,
-    metrics: Any = None,
-    *,
-    provider: str | None = None,
-    model: str | None = None,
-    role: str | None = None,
-    **kwargs: Any,
-) -> list[dict[str, Any]]:
-    """Return ready provider account targets ordered by their route score."""
-    provider_n = str(provider or "").strip().lower() or None
-    model_n = str(model or "").strip() or None
-    targets: list[dict[str, Any]] = []
-    ids = [provider_n] if provider_n else list(registry.ordered_ids())
-    for pid in ids:
-        if not pid:
-            continue
-        info = registry.get(pid) or {}
-        if not info.get("enabled"):
-            continue
-        if role and info.get("roles") and role not in info["roles"]:
-            continue
-        creds = []
-        try:
-            creds = registry.credentials(pid) or []
-        except Exception:
-            creds = []
-        names = [c for c in creds if isinstance(c, dict)]
-        if not names:
-            names = [{"name": "default"}]
-        for cred in names:
-            targets.append(
-                {
-                    "provider": pid,
-                    "account": cred.get("name") or cred.get("account") or "default",
-                    "model": model_n or info.get("default_model") or "",
-                    "score": 0.5,
-                }
-            )
-    targets.sort(key=lambda item: (-float(item.get("score") or 0.0), str(item.get("provider") or "")))
-    return targets

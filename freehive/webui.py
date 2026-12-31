@@ -1531,6 +1531,7 @@ function planStatusHtml(plan, projectName) {
         + '</div>';
     });
     html += '</div>';
+    html += '<label class="small" style="display:flex;gap:6px;align-items:center;margin:8px 0"><input type="checkbox" id="plan-shell-reviewed"> I reviewed the shell test commands listed above</label>';
     html += '<div class="inline-form">'
       + '<button type="button" onclick="savePlanEdits()">Save edits</button>'
       + '<button type="button" class="primary" onclick="approveProjectPlan()">Approve plan &amp; start</button>'
@@ -1721,6 +1722,11 @@ async function revisePlanWithAI() {
 async function approveProjectPlan() {
   const projectName = S.projectName;
   if (!projectName) return;
+  const reviewedEl = $('#plan-shell-reviewed');
+  if (reviewedEl && !reviewedEl.checked) {
+    toast('Review the shell test commands and tick the checkbox before approving', 'bad');
+    return;
+  }
   if (!confirm('Approve the plan and start its tasks?')) return;
   try {
     if (S.planDirty) {
@@ -1730,7 +1736,7 @@ async function approveProjectPlan() {
     }
     S.planDirty = false;
     await api('/api/projects/' + encodeURIComponent(projectName) + '/plan/approve', {
-      method: 'POST', body: {},
+      method: 'POST', body: { reviewed_shell_tests: true },
     });
     toast('Plan approved. Tasks are starting...');
     if (S.currentRefresh) await S.currentRefresh();

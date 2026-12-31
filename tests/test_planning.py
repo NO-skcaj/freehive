@@ -235,7 +235,7 @@ class PlanTaskVerificationFlowTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "name": "final files",
                         "type": "command",
-                        "command": "test -f dep.txt && test -f out.txt",
+                        "command": "test -f out.txt",
                         "timeout": 30,
                         "requirement": 1,
                     }
@@ -282,7 +282,7 @@ class PlanTaskVerificationFlowTests(unittest.IsolatedAsyncioTestCase):
                             {
                                 "name": "out ready",
                                 "type": "command",
-                                "command": 'test "$(cat out.txt)" = "4"',
+                                "command": "python3 -c \"import pathlib,sys; sys.exit(0 if pathlib.Path('out.txt').read_text().strip() == '4' else 1)\"",
                                 "timeout": 30,
                                 "requirement": 1,
                             }
@@ -757,7 +757,11 @@ class PlanApprovalFlowTests(unittest.IsolatedAsyncioTestCase):
             svc._resume_project_plan = fake_resume
             plan["tasks"][0]["status"] = "succeeded"
             plan["tasks"][0]["attempt"] = 1
-            result = await svc.rpc_project_plan_approve({"project": "demo"}, None)
+            with self.assertRaises(RpcError):
+                await svc.rpc_project_plan_approve({"project": "demo"}, None)
+            result = await svc.rpc_project_plan_approve(
+                {"project": "demo", "reviewed_shell_tests": True}, None
+            )
             await asyncio.sleep(0)
             self.assertTrue(result["approved"])
             self.assertEqual(len(resumed), 1)
