@@ -1,3 +1,13 @@
+## WARNING
+
+THIS PROJECT IS NO LONGER MAINTAINED.
+
+FreeHive was a project used to learn how to engineer software effectively at scale utilizing LLMs i.e. this is a learning project which exists as inspiration for my next projects.
+
+The intended purpose of this project (separate from building skills) was to accelerate my LLM usage to a professional level without spending professional levels of tokens for enterprise levels of tokens and enterprise level interfaces. I initially wanted a web ui for my freebuff tui so I could remote into my machine and do programming work easier (specifically for my robotics project that now resides in "robot-testing"). I eventually added more and more features to the "proto-FreeHive," called freebuff-web at the time, that I eventually created a brand new piece of software that was engineered specifically for scale. I integrated more and more LLM providers, multiple token usage, a whole planning suite with agent roles, an orchestrator, planning etc. I also had a system (which I didn't quite finish) for ranking the effectiveness and reliability of certain providers/providers' models such that the planning orchestrator LLM could make a more informed decision on which agent should be doing which task.
+
+Of course, I eventually realized that projects like OrcaRouter and OMP virtually did this exact same thing but better. Although they did it as a TUI not as a web ui, but I'm not allergic to simply using SSH to get into my home computer remotely over a simple tailnet (i.e. Tailscale). I plan to create another project with uses those projects as providers (provider aggregation inception!) specifically to optimize my robotics programming workflow even more than simply using free tiers of Deepseek, Claude, or ChatGPT.
+
 # FreeHive (`fh`)
 
 FreeHive is a local CLI and background service that aggregates free-tier,
